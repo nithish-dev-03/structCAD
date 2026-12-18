@@ -5,11 +5,14 @@ from pydantic import BaseModel, Field
 
 class ExtractedFieldItem(BaseModel):
     member_id: Optional[str] = Field(
-        default=None, description="Structural member identifier such as F1, B1, C1."
+        default=None, description="Structural member identifier such as F1, B1, C1, DS-01, G1-S1, PC-P1, BP-P1-1, A1."
     )
     member_type: Optional[str] = Field(
         default=None,
-        description="Canonical member type: isolated_footing, beam, column, slab, or general.",
+        description=(
+            "Canonical member type: isolated_footing, deck_slab, beam, longitudinal_girder, "
+            "cross_beam, column, pier, pile_cap, bored_pile, abutment, or unknown."
+        ),
     )
     field_name: str = Field(
         description="Canonical engineering field name, e.g. width, length, thickness, clear_cover, "

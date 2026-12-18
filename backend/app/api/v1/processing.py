@@ -13,12 +13,21 @@ from app.api.deps import (
 from app.db.session import get_db, get_session_factory
 from app.document_processors.classifier import DocumentClassifier
 from app.embeddings.vector_store import ProjectVectorStore
+from app.engineering.member_taxonomy import (
+    MEMBER_TYPE_LABELS,
+    classify_structural_member,
+    is_scope_identifier,
+    normalize_member_type,
+)
 from app.extraction.service import StructuralExtractor
-from app.models.engineering import MissingInformation, ValidationResult
+from app.models.engineering import ExtractedRecord, StructuralMember
+from app.models.project import Document
 from app.models.user import User
 from app.models.workflow import ProcessingJob, WorkflowCheckpoint
 from app.repositories.project_repo import ProjectRepository
 from app.schemas.engineering import (
+    MemberClassificationConfirmRequest,
+    MemberRegistryEntryRead,
     MissingInformationRead,
     ProcessingJobRead,
     ProcessRequest,
@@ -28,7 +37,7 @@ from app.schemas.engineering import (
     ValidationSummary,
 )
 from app.services.audit_service import record_audit_log
-from app.validation.rules import TASK_REQUIRED_FIELDS, run_deterministic_validation
+from app.validation.rules import run_deterministic_validation
 from app.workflows.graph import StructuralWorkflowRunner
 
 router = APIRouter(tags=["Processing & Validation"])
@@ -289,6 +298,27 @@ async def delete_job(
     await db.commit()
 
 
+def _build_validation_summary(project_id: str, summary: dict) -> ValidationSummary:
+    return ValidationSummary(
+        project_id=project_id,
+        task_type=summary["task_type"],
+        overall_status=summary["overall_status"],
+        available_inputs=summary["available_inputs"],
+        required_inputs=summary["required_inputs"],
+        missing_items=[MissingInformationRead.model_validate(m) for m in summary["missing_items"]],
+        validation_results=[
+            ValidationResultRead.model_validate(v) for v in summary["validation_results"]
+        ],
+        conflict_count=summary["conflict_count"],
+        unverified_count=summary["unverified_count"],
+        compatible_members=summary.get("compatible_members", []),
+        excluded_members=summary.get("excluded_members", []),
+        members_needing_classification_review=summary.get(
+            "members_needing_classification_review", []
+        ),
+    )
+
+
 @router.post("/projects/{project_id}/validate", response_model=ValidationSummary)
 async def validate_project(
     project_id: str,
@@ -299,100 +329,196 @@ async def validate_project(
     """Execute deterministic engineering completeness, conflict, and bounds checks."""
     await ProjectRepository.get_owned(db, project_id, current_user.id)
     summary = await run_deterministic_validation(
-        db, project_id=project_id, owner_id=current_user.id, task_type=payload.task_type
+        db,
+        project_id=project_id,
+        owner_id=current_user.id,
+        task_type=payload.task_type,
+        selected_members=payload.selected_members,
     )
     await db.commit()
-    return ValidationSummary(
-        project_id=project_id,
-        task_type=payload.task_type,
-        overall_status=summary["overall_status"],
-        available_inputs=summary["available_inputs"],
-        required_inputs=summary["required_inputs"],
-        missing_items=[MissingInformationRead.model_validate(m) for m in summary["missing_items"]],
-        validation_results=[
-            ValidationResultRead.model_validate(v) for v in summary["validation_results"]
-        ],
-        conflict_count=summary["conflict_count"],
-        unverified_count=summary["unverified_count"],
-    )
+    return _build_validation_summary(project_id, summary)
 
 
 @router.get("/projects/{project_id}/validation", response_model=ValidationSummary)
 async def get_project_validation(
     project_id: str,
     task_type: str = Query(default="footing_reinforcement_detail"),
+    selected_members: list[str] | None = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Fetch or compute the latest deterministic validation summary for a project."""
     await ProjectRepository.get_owned(db, project_id, current_user.id)
-    missing = (
-        await db.scalars(
-            select(MissingInformation).where(
-                MissingInformation.project_id == project_id,
-                MissingInformation.owner_id == current_user.id,
-                MissingInformation.task_type == task_type,
-            )
-        )
-    ).all()
-    results = (
-        await db.scalars(
-            select(ValidationResult).where(
-                ValidationResult.project_id == project_id,
-                ValidationResult.owner_id == current_user.id,
-                ValidationResult.task_type == task_type,
-            )
-        )
-    ).all()
-
-    if not missing and not results:
-        summary = await run_deterministic_validation(
-            db, project_id=project_id, owner_id=current_user.id, task_type=task_type
-        )
-        await db.commit()
-        return ValidationSummary(
-            project_id=project_id,
-            task_type=task_type,
-            overall_status=summary["overall_status"],
-            available_inputs=summary["available_inputs"],
-            required_inputs=summary["required_inputs"],
-            missing_items=[
-                MissingInformationRead.model_validate(m) for m in summary["missing_items"]
-            ],
-            validation_results=[
-                ValidationResultRead.model_validate(v) for v in summary["validation_results"]
-            ],
-            conflict_count=summary["conflict_count"],
-            unverified_count=summary["unverified_count"],
-        )
-
-    required_fields = [
-        f
-        for f, _ in TASK_REQUIRED_FIELDS.get(
-            task_type, TASK_REQUIRED_FIELDS["footing_reinforcement_detail"]
-        )
-    ]
-    missing_fields_set = {m.field_name for m in missing if not m.is_resolved}
-    available_inputs = [f for f in required_fields if f not in missing_fields_set]
-    conflict_count = sum(1 for r in results if r.status == "conflict")
-    failed_count = sum(1 for r in results if r.status == "failed")
-    if conflict_count > 0:
-        overall = "Conflicting Data"
-    elif failed_count > 0:
-        overall = "Generation Blocked"
-    elif missing_fields_set:
-        overall = "Incomplete"
-    else:
-        overall = "Ready for Generation"
-
-    return ValidationSummary(
+    summary = await run_deterministic_validation(
+        db,
         project_id=project_id,
+        owner_id=current_user.id,
         task_type=task_type,
-        overall_status=overall,
-        available_inputs=available_inputs,
-        required_inputs=required_fields,
-        missing_items=[MissingInformationRead.model_validate(m) for m in missing],
-        validation_results=[ValidationResultRead.model_validate(r) for r in results],
-        conflict_count=conflict_count,
-        unverified_count=0,
+        selected_members=selected_members,
+    )
+    await db.commit()
+    return _build_validation_summary(project_id, summary)
+
+
+@router.get("/projects/{project_id}/members", response_model=list[MemberRegistryEntryRead])
+async def list_project_member_registry(
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return authoritative project-scoped member registry with classification provenance & review status."""
+    await ProjectRepository.get_owned(db, project_id, current_user.id)
+    docs = (
+        await db.scalars(
+            select(Document).where(Document.project_id == project_id, Document.owner_id == current_user.id)
+        )
+    ).all()
+    records = (
+        await db.scalars(
+            select(ExtractedRecord).where(
+                ExtractedRecord.project_id == project_id,
+                ExtractedRecord.owner_id == current_user.id,
+                ExtractedRecord.verification_status != "rejected",
+            )
+        )
+    ).all()
+    existing_members = (
+        await db.scalars(
+            select(StructuralMember).where(
+                StructuralMember.project_id == project_id,
+                StructuralMember.owner_id == current_user.id,
+            )
+        )
+    ).all()
+    doc_texts = [(d.filename, d.extracted_text or "") for d in docs if d.extracted_text]
+    members_by_code = {m.member_code.strip().upper(): m for m in existing_members}
+    recs_by_code: dict[str, list[ExtractedRecord]] = {}
+    for r in records:
+        if r.member_id and not is_scope_identifier(r.member_id):
+            recs_by_code.setdefault(r.member_id.strip().upper(), []).append(r)
+
+    all_codes = sorted(
+        {c for c in set(members_by_code) | set(recs_by_code) if not is_scope_identifier(c)}
+    )
+    out: list[MemberRegistryEntryRead] = []
+    for code in all_codes:
+        cls = classify_structural_member(
+            member_id=code,
+            records=recs_by_code.get(code, []),
+            document_texts=doc_texts,
+            existing_member=members_by_code.get(code),
+        )
+        out.append(
+            MemberRegistryEntryRead(
+                member_id=cls.member_id,
+                member_type=cls.member_type,
+                member_type_label=MEMBER_TYPE_LABELS.get(cls.member_type, cls.member_type),
+                classification_source=cls.classification_source,
+                classification_confidence=cls.confidence,
+                classification_status=cls.classification_status,
+                supporting_sources=cls.supporting_sources,
+                review_status=cls.review_status,
+                needs_human_review=cls.needs_human_review,
+                review_reason=cls.review_reason,
+            )
+        )
+    return out
+
+
+@router.post(
+    "/projects/{project_id}/members/{member_id}/confirm-classification",
+    response_model=MemberRegistryEntryRead,
+)
+async def confirm_member_classification(
+    project_id: str,
+    member_id: str,
+    payload: MemberClassificationConfirmRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Engineer confirmation/assignment of a member's authoritative canonical classification."""
+    await ProjectRepository.get_owned(db, project_id, current_user.id)
+    clean_id = member_id.strip().upper()
+    canonical = normalize_member_type(payload.member_type)
+    if canonical == "unknown":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported or unknown member_type '{payload.member_type}'. Choose a concrete structural member type.",
+        )
+
+    existing = await db.scalar(
+        select(StructuralMember).where(
+            StructuralMember.project_id == project_id,
+            StructuralMember.owner_id == current_user.id,
+            StructuralMember.member_code == clean_id,
+        )
+    )
+    recs = (
+        await db.scalars(
+            select(ExtractedRecord).where(
+                ExtractedRecord.project_id == project_id,
+                ExtractedRecord.owner_id == current_user.id,
+                ExtractedRecord.member_id == clean_id,
+            )
+        )
+    ).all()
+    if not existing and not recs:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Member '{clean_id}' does not exist in this project; upload or extract member records first.",
+        )
+
+    refs = sorted({r.source_reference for r in recs if r.source_reference})
+    cls_payload = {
+        "member_id": clean_id,
+        "member_type": canonical,
+        "confidence": 1.0,
+        "is_ambiguous": False,
+        "needs_human_review": False,
+        "member_found": True,
+        "classification_source": f"engineer_confirmed:{current_user.email}",
+        "classification_status": "confirmed",
+        "review_status": "approved",
+        "supporting_sources": refs,
+        "review_reason": payload.notes,
+    }
+    if existing:
+        dims = dict(existing.dimensions_json or {})
+        dims["_classification"] = cls_payload
+        existing.member_type = canonical
+        existing.dimensions_json = dims
+        existing.approval_status = "classification_confirmed"
+    else:
+        db.add(
+            StructuralMember(
+                project_id=project_id,
+                owner_id=current_user.id,
+                member_code=clean_id,
+                member_type=canonical,
+                units="mm",
+                dimensions_json={"_classification": cls_payload},
+                approval_status="classification_confirmed",
+            )
+        )
+
+    await record_audit_log(
+        db,
+        user_id=current_user.id,
+        project_id=project_id,
+        action="MEMBER_CLASSIFICATION_CONFIRMED",
+        resource_type="structural_member",
+        details=f"Confirmed {clean_id} as {canonical}",
+    )
+    await db.commit()
+    return MemberRegistryEntryRead(
+        member_id=clean_id,
+        member_type=canonical,
+        member_type_label=MEMBER_TYPE_LABELS.get(canonical, canonical),
+        classification_source=cls_payload["classification_source"],
+        classification_confidence=1.0,
+        classification_status="confirmed",
+        supporting_sources=refs,
+        review_status="approved",
+        needs_human_review=False,
+        review_reason=payload.notes,
     )

@@ -134,6 +134,45 @@ export type CompletenessStatus =
   | "Ready for Generation"
   | "Generation Blocked";
 
+export interface MemberExtractedValueSummary {
+  record_id: string;
+  field_name: string;
+  value: string | null;
+  unit: string | null;
+  source_reference: string | null;
+  confidence: number | null;
+  verification_status: string;
+  extraction_method: string;
+  is_inferred: boolean;
+}
+
+export interface MemberClassificationEvidence {
+  signal_type: string;
+  inferred_type: string;
+  weight: number;
+  detail: string;
+  source_reference?: string | null;
+}
+
+export interface MemberValidationAssessment {
+  member_id: string;
+  member_type: string;
+  member_type_label: string;
+  classification_confidence: number;
+  needs_classification_review: boolean;
+  applicable_requirements: string[];
+  available_fields: string[];
+  missing_fields: Array<{ field_name: string; description: string }>;
+  conflicts: Array<{ field_name: string; message: string }>;
+  failed_rules: Array<{ rule_code: string; message: string }>;
+  extracted_values: MemberExtractedValueSummary[];
+  unverified_count?: number;
+  status?: string;
+  exclusion_reason?: string;
+  applicable_task?: string | null;
+  evidence?: MemberClassificationEvidence[];
+}
+
 export interface ValidationSummary {
   project_id: string;
   task_type: string;
@@ -144,6 +183,17 @@ export interface ValidationSummary {
   validation_results: ValidationResultItem[];
   conflict_count: number;
   unverified_count: number;
+  compatible_members?: MemberValidationAssessment[];
+  excluded_members?: MemberValidationAssessment[];
+  members_needing_classification_review?: Array<{
+    member_id: string;
+    member_type: string;
+    member_type_label: string;
+    confidence: number;
+    is_ambiguous: boolean;
+    review_reason?: string | null;
+    evidence: MemberClassificationEvidence[];
+  }>;
 }
 
 export type JobStatus =
@@ -193,6 +243,19 @@ export interface ProcessingJob {
   updated_at: string;
 }
 
+export interface MemberRegistryEntry {
+  member_id: string;
+  member_type: string;
+  member_type_label: string;
+  classification_source: string;
+  classification_confidence: number;
+  classification_status: string;
+  supporting_sources: string[];
+  review_status: string;
+  needs_human_review: boolean;
+  review_reason: string | null;
+}
+
 export interface MemberEligibilityResponse {
   eligible: boolean;
   status:
@@ -201,20 +264,45 @@ export interface MemberEligibilityResponse {
     | "CONFLICTING_DATA"
     | "GENERATION_BLOCKED"
     | "CAD_READY";
+  eligibility_code?: string;
+  member_found?: boolean;
   member_id: string;
   drawing_type: string;
+  member_type?: string;
+  classification_confidence?: number;
+  classification_status?: string;
+  classification_source?: string;
+  review_status?: string;
+  needs_classification_review?: boolean;
+  supporting_sources?: string[];
   reasons: string[];
   missing_fields: Array<{ field_name: string; description: string }>;
   unverified_fields: Array<{
     field_name: string;
     record_id: string;
     value: string | null;
+    unit?: string | null;
     verification_status: string;
     extraction_method: string;
     source_reference: string | null;
   }>;
   conflicts: Array<{ field_name: string; message: string }>;
   failed_rules: Array<{ rule_code: string; message: string }>;
+  unit_errors?: Array<{ field_name: string; value: string | null; unit: string | null; message: string }>;
+  missing_source_documents?: Array<{ field_name: string; message: string }>;
+  field_provenance?: Array<{
+    record_id: string;
+    field_name: string;
+    member_type: string | null;
+    value: string | null;
+    unit: string | null;
+    normalized_mm: number | null;
+    unit_error: string | null;
+    source_reference: string | null;
+    original_text: string | null;
+    confidence: number | null;
+    verification_status: string;
+  }>;
   source_documents: string[];
 }
 

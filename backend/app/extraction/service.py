@@ -4,6 +4,7 @@ from typing import Protocol
 
 from langchain_core.prompts import ChatPromptTemplate
 
+from app.engineering.member_taxonomy import normalize_member_type
 from app.extraction.schemas import ExtractedFieldItem, StructuredEngineeringExtraction
 from app.integrations.google_genai.client import AIConfigurationError, get_gemini_chat_model
 
@@ -16,8 +17,11 @@ STRICT SECURITY & ENGINEERING RULES:
 2. NEVER invent, guess, or fabricate structural dimensions, bar diameters, spacings,
    quantities, concrete grades, or loads.
 3. If a value is not explicitly stated, set field_value to null and list it in missing_fields.
-4. Preserve exact original_text and source_reference for every extracted item.
-5. Mark is_inferred=true ONLY if a value was indirectly interpreted rather than literally stated."""
+4. Classify member_type using ONLY exact evidence in the document:
+   isolated_footing, deck_slab, beam, longitudinal_girder, cross_beam, column,
+   pier, pile_cap, bored_pile, abutment, or unknown.
+5. Preserve exact original_text and source_reference for every extracted item.
+6. Mark is_inferred=true ONLY if a value was indirectly interpreted rather than literally stated."""
 
 EXTRACTION_PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -86,6 +90,30 @@ class DeterministicTextFallbackExtractor:
         re.IGNORECASE,
     )
     CONCRETE_RE = re.compile(r"\b(M\d{2}|C\d{2}/\d{2})\b")
+    MEMBER_TOKEN_RE = re.compile(
+        r"\b(?:PC-[AP]\d+|BP-[AP]\d+-\d+|DS-\d+|CB-(?:S\d+|P\d+)|G\d+-S\d+|P\d+-C\d+|A\d+|F\d+|B\d+|C\d+)\b",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _infer_line_member_type(line: str, member_id: str) -> str | None:
+        low = line.lower()
+        for phrase, ctype in [
+            ("bored-pile", "bored_pile"),
+            ("bored pile", "bored_pile"),
+            ("pile cap", "pile_cap"),
+            ("deck slab", "deck_slab"),
+            ("cross beam", "cross_beam"),
+            ("longitudinal girder", "longitudinal_girder"),
+            ("girder", "longitudinal_girder"),
+            ("pier column", "pier"),
+            ("abutment", "abutment"),
+            ("footing", "isolated_footing"),
+        ]:
+            if phrase in low:
+                return ctype
+        norm = normalize_member_type(member_id)
+        return norm if norm != "unknown" else None
 
     async def extract(
         self, *, filename: str, content: str, task_type: str
@@ -113,6 +141,118 @@ class DeterministicTextFallbackExtractor:
                         )
                     )
 
+        # Structured GA / engineering memo line extraction with member-list attribution
+        for lineno, raw_line in enumerate(content.splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            members_in_line = [m.upper() for m in self.MEMBER_TOKEN_RE.findall(line)]
+
+            # Span drift / bearing callouts (e.g., "SPAN 1 = 23850 mm" or "Span 1 C/C Bearing = 24000 mm")
+            span_match = re.search(
+                r"\bSPAN\s*(1|2)\b[^=\d]{0,30}=?\s*(\d{4,6})\s*(mm|m)\b",
+                line,
+                re.IGNORECASE,
+            )
+            if span_match and not members_in_line:
+                span_id = f"SPAN-{span_match.group(1)}"
+                items.append(
+                    ExtractedFieldItem(
+                        member_id=span_id,
+                        member_type="unknown",
+                        field_name="span_length",
+                        field_value=span_match.group(2),
+                        unit=span_match.group(3),
+                        source_reference=f"{filename}#line={lineno}",
+                        original_text=line,
+                        confidence=0.95,
+                        is_inferred=False,
+                    )
+                )
+
+            if not members_in_line:
+                continue
+
+            src_ref = f"{filename}#line={lineno}"
+            inferred_line_type = self._infer_line_member_type(line, members_in_line[0])
+
+            # Key-value pairs on the line
+            kv_patterns: list[tuple[re.Pattern[str], str, str | None]] = [
+                (re.compile(r"\bWidth\s*[:=]?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE), "width", "mm"),
+                (
+                    re.compile(r"\b(?:Depth|Thickness)\s*(?:as|=|:)?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE),
+                    "thickness",
+                    "mm",
+                ),
+                (re.compile(r"\bStem\s+Height\s*[:=]?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE), "stem_height", "mm"),
+                (re.compile(r"\bDia(?:meter)?\s*[:=]?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE), "diameter", "mm"),
+                (
+                    re.compile(r"\b(?:Clear\s*)?Cover\s*(?:to|=|:)?\s*(\d{2,3})\s*(mm)\b", re.IGNORECASE),
+                    "clear_cover",
+                    "mm",
+                ),
+                (
+                    re.compile(r"\b(?:Concrete(?:\s+grade)?\s*(?:as|=|:)?)\s*(M\d{2}|C\d{2}/\d{2})\b", re.IGNORECASE),
+                    "concrete_grade",
+                    None,
+                ),
+            ]
+            dim_pair = re.search(r"(\d{3,5})\s*[xX×]\s*(\d{3,5})\s*(mm)\b", line)
+
+            for m_id in dict.fromkeys(members_in_line):
+                mtype = inferred_line_type
+                if mtype == "isolated_footing" and any(
+                    it.member_id == m_id and it.source_reference == filename for it in items
+                ):
+                    continue
+                for pat, fname, unit_default in kv_patterns:
+                    m = pat.search(line)
+                    if m:
+                        eff_fname = (
+                            "width" if fname == "thickness" and mtype == "abutment" else fname
+                        )
+                        items.append(
+                            ExtractedFieldItem(
+                                member_id=m_id,
+                                member_type=mtype,
+                                field_name=eff_fname,
+                                field_value=m.group(1),
+                                unit=m.group(2) if m.lastindex and m.lastindex >= 2 else unit_default,
+                                source_reference=src_ref,
+                                original_text=line,
+                                confidence=0.92,
+                                is_inferred=False,
+                            )
+                        )
+                if dim_pair and not re.match(r"^F\d+$", m_id):
+                    items.append(
+                        ExtractedFieldItem(
+                            member_id=m_id,
+                            member_type=mtype,
+                            field_name="width",
+                            field_value=dim_pair.group(1),
+                            unit=dim_pair.group(3),
+                            source_reference=src_ref,
+                            original_text=line,
+                            confidence=0.92,
+                            is_inferred=False,
+                        )
+                    )
+                    items.append(
+                        ExtractedFieldItem(
+                            member_id=m_id,
+                            member_type=mtype,
+                            field_name="length",
+                            field_value=dim_pair.group(2),
+                            unit=dim_pair.group(3),
+                            source_reference=src_ref,
+                            original_text=line,
+                            confidence=0.92,
+                            is_inferred=False,
+                        )
+                    )
+
+        # Fallback regexes for simple single-member F/B/C sheets when no detailed line match found
         member_hint_match = re.search(r"\b([FBC]\d+)\b", content)
         default_member = member_hint_match.group(1).upper() if member_hint_match else None
 
@@ -149,35 +289,56 @@ class DeterministicTextFallbackExtractor:
                 )
             )
 
-        cover_match = self.COVER_RE.search(content)
-        if cover_match:
-            items.append(
-                ExtractedFieldItem(
-                    member_id=default_member,
-                    field_name="clear_cover",
-                    field_value=cover_match.group("cover"),
-                    unit=cover_match.group("unit") or "mm",
-                    source_reference=filename,
-                    original_text=cover_match.group(0),
-                    confidence=0.92,
-                    is_inferred=False,
-                )
+        if default_member:
+            inferred_footing_type = (
+                "isolated_footing"
+                if default_member.startswith("F")
+                and ("footing" in content.lower() or "footing" in filename.lower())
+                else None
             )
+            if not any(i.member_id == default_member and i.field_name == "clear_cover" for i in items):
+                cover_match = self.COVER_RE.search(content)
+                if cover_match:
+                    items.append(
+                        ExtractedFieldItem(
+                            member_id=default_member,
+                            member_type=inferred_footing_type,
+                            field_name="clear_cover",
+                            field_value=cover_match.group("cover"),
+                            unit=cover_match.group("unit") or "mm",
+                            source_reference=filename,
+                            original_text=cover_match.group(0),
+                            confidence=0.92,
+                            is_inferred=False,
+                        )
+                    )
 
-        conc_match = self.CONCRETE_RE.search(content)
-        if conc_match:
-            items.append(
-                ExtractedFieldItem(
-                    member_id=default_member,
-                    field_name="concrete_grade",
-                    field_value=conc_match.group(1),
-                    unit=None,
-                    source_reference=filename,
-                    original_text=conc_match.group(0),
-                    confidence=0.92,
-                    is_inferred=False,
-                )
-            )
+            if not any(i.member_id == default_member and i.field_name == "concrete_grade" for i in items):
+                conc_match = self.CONCRETE_RE.search(content)
+                if conc_match:
+                    items.append(
+                        ExtractedFieldItem(
+                            member_id=default_member,
+                            member_type=inferred_footing_type,
+                            field_name="concrete_grade",
+                            field_value=conc_match.group(1),
+                            unit=None,
+                            source_reference=filename,
+                            original_text=conc_match.group(0),
+                            confidence=0.92,
+                            is_inferred=False,
+                        )
+                    )
+
+        # Deduplicate exact (member_id, field_name, field_value, source_reference)
+        seen_keys: set[tuple[str | None, str, str | None, str | None]] = set()
+        deduped: list[ExtractedFieldItem] = []
+        for item in items:
+            k = (item.member_id, item.field_name, item.field_value, item.source_reference)
+            if k not in seen_keys:
+                seen_keys.add(k)
+                deduped.append(item)
+        items = deduped
 
         found_fields = ", ".join(sorted({i.field_name for i in items}))
         summary = (

@@ -3,8 +3,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { Compass, Download, ShieldAlert, Cpu, Eye, CheckCircle2 } from "lucide-react";
 import { toast } from "sonner";
-import { cadService, documentService } from "@/services/projectService";
+import { cadService, documentService, workflowService } from "@/services/projectService";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/input";
@@ -19,13 +20,19 @@ export function CadGenerationPage() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
-  const [memberId, setMemberId] = React.useState("F1");
+  const [memberId, setMemberId] = React.useState("");
   const [drawingType, setDrawingType] = React.useState("footing_reinforcement_detail");
   const [units, setUnits] = React.useState("mm");
   const [layerStandard, setLayerStandard] = React.useState("AIA_STRUCTURAL");
   const [scale, setScale] = React.useState("1:25");
   const [selectedDrawing, setSelectedDrawing] = React.useState<GeneratedDrawing | null>(null);
   const [inspectTab, setInspectTab] = React.useState<"preview" | "ir" | "bbs">("preview");
+
+  const { data: membersRegistry = [] } = useQuery({
+    queryKey: ["members-registry", activeProjectId],
+    queryFn: () => workflowService.listMembers(activeProjectId!),
+    enabled: Boolean(activeProjectId),
+  });
 
   const { data: extractions = [] } = useQuery({
     queryKey: ["extractions", activeProjectId],
@@ -58,11 +65,21 @@ export function CadGenerationPage() {
   });
 
   const availableMembers = React.useMemo(() => {
-    const ids = Array.from(
-      new Set(extractions.map((e) => e.member_id).filter((id): id is string => Boolean(id)))
-    );
-    return ids.length > 0 ? ids : ["F1"];
-  }, [extractions]);
+    const scopePattern = /^(DEFAULT|PROJECT|UNSPECIFIED|SPAN[\s\-_]*\d+)$/i;
+    const fromRegistry = membersRegistry.map((m) => m.member_id);
+    const fromExtractions = extractions
+      .map((e) => e.member_id)
+      .filter((id): id is string => Boolean(id && !scopePattern.test(id.trim())));
+    return Array.from(new Set([...fromRegistry, ...fromExtractions]));
+  }, [membersRegistry, extractions]);
+
+  React.useEffect(() => {
+    if (availableMembers.length > 0 && (!memberId || !availableMembers.includes(memberId))) {
+      setMemberId(availableMembers[0]);
+    } else if (availableMembers.length === 0 && memberId) {
+      setMemberId("");
+    }
+  }, [availableMembers, memberId]);
 
   const generateMutation = useMutation({
     mutationFn: () =>
@@ -129,9 +146,25 @@ export function CadGenerationPage() {
               <CardTitle className="text-sm">
                 CAD Eligibility Gate — Member {eligibility.member_id} (
                 {eligibility.drawing_type.replace(/_/g, " ")})
+                {eligibility.member_type && eligibility.member_type !== "unknown" && (
+                  <span className="ml-2 text-xs font-normal text-muted-foreground">
+                    [{eligibility.member_type.replace(/_/g, " ")}
+                    {typeof eligibility.classification_confidence === "number"
+                      ? ` • ${Math.round(eligibility.classification_confidence * 100)}% conf`
+                      : ""}
+                    ]
+                  </span>
+                )}
               </CardTitle>
             </div>
-            <StatusBadge status={eligibility.status} />
+            <div className="flex items-center gap-2">
+              {eligibility.eligibility_code && (
+                <Badge variant={eligibility.eligible ? "success" : "warning"}>
+                  {eligibility.eligibility_code.replace(/_/g, " ")}
+                </Badge>
+              )}
+              <StatusBadge status={eligibility.status} />
+            </div>
           </CardHeader>
           <CardContent className="space-y-2 text-xs">
             {eligibility.eligible ? (
@@ -148,6 +181,16 @@ export function CadGenerationPage() {
                     <li key={idx}>{reason}</li>
                   ))}
                 </ul>
+                {eligibility.unit_errors && eligibility.unit_errors.length > 0 && (
+                  <div className="rounded border border-destructive/40 bg-destructive/5 p-2 text-[11px] text-destructive">
+                    Unit errors: {eligibility.unit_errors.map((u) => u.message).join(" | ")}
+                  </div>
+                )}
+                {eligibility.missing_source_documents && eligibility.missing_source_documents.length > 0 && (
+                  <div className="rounded border border-amber-300 bg-amber-50/40 p-2 text-[11px] text-amber-900 dark:bg-amber-950/20 dark:text-amber-200">
+                    Source gaps: {eligibility.missing_source_documents.map((s) => s.message).join(" | ")}
+                  </div>
+                )}
                 <div className="flex flex-wrap gap-2 pt-1">
                   <Button
                     type="button"
@@ -186,13 +229,18 @@ export function CadGenerationPage() {
               <Select
                 id="cad-member"
                 value={memberId}
+                disabled={availableMembers.length === 0}
                 onChange={(e) => setMemberId(e.target.value)}
               >
-                {availableMembers.map((id) => (
-                  <option key={id} value={id}>
-                    {id}
-                  </option>
-                ))}
+                {availableMembers.length === 0 ? (
+                  <option value="">No registered members in project</option>
+                ) : (
+                  availableMembers.map((id) => (
+                    <option key={id} value={id}>
+                      {id}
+                    </option>
+                  ))
+                )}
               </Select>
             </div>
 
@@ -220,6 +268,7 @@ export function CadGenerationPage() {
                   <option value="mm">mm</option>
                   <option value="m">m</option>
                   <option value="in">in</option>
+                  <option value="ft">ft</option>
                 </Select>
               </div>
               <div className="space-y-1.5">
@@ -263,6 +312,7 @@ export function CadGenerationPage() {
               className="w-full"
               onClick={() => generateMutation.mutate()}
               disabled={
+                !memberId ||
                 generateMutation.isPending ||
                 (hasExplicitEligibility && eligibility?.eligible === false)
               }

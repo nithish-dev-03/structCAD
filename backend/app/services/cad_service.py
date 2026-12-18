@@ -27,27 +27,46 @@ class CadOrchestrationService:
     """Validates member eligibility, builds member-specific IR, runs DXF engine, and opens review."""
 
     @staticmethod
-    def _req_mm(fields: dict[str, ExtractedRecord], name: str, member_id: str) -> float:
+    def _req_mm(
+        fields: dict[str, ExtractedRecord],
+        name: str,
+        member_id: str,
+        project_default_units: str = "mm",
+    ) -> float:
         rec = fields.get(name)
         if not rec or rec.field_value is None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"Missing verified required field '{name}' for member '{member_id}'.",
             )
-        val = _to_mm(rec.field_value, rec.unit)
+        val = _to_mm(
+            rec.field_value,
+            rec.unit,
+            project_default_units=project_default_units,
+            field_name=name,
+        )
         if val is None or val <= 0:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"Invalid numeric value for '{name}': '{rec.field_value}'.",
+                detail=f"Invalid numeric value or unit for '{name}': '{rec.field_value} {rec.unit or ''}'.",
             )
         return val
 
     @staticmethod
-    def _opt_mm(fields: dict[str, ExtractedRecord], name: str) -> float | None:
+    def _opt_mm(
+        fields: dict[str, ExtractedRecord],
+        name: str,
+        project_default_units: str = "mm",
+    ) -> float | None:
         rec = fields.get(name)
         if not rec or rec.field_value is None:
             return None
-        val = _to_mm(rec.field_value, rec.unit)
+        val = _to_mm(
+            rec.field_value,
+            rec.unit,
+            project_default_units=project_default_units,
+            field_name=name,
+        )
         return val if val is not None and val > 0 else None
 
     @staticmethod
@@ -68,14 +87,15 @@ class CadOrchestrationService:
         fields: dict[str, ExtractedRecord],
         multi: dict[str, list[ExtractedRecord]],
         source_docs: list[str],
+        project_default_units: str = "mm",
     ) -> tuple[FootingDetailIR, dict[str, float], dict[str, ReinforcementSpec]]:
-        width_mm = CadOrchestrationService._req_mm(fields, "width", member_id)
-        length_mm = CadOrchestrationService._req_mm(fields, "length", member_id)
-        thickness_mm = CadOrchestrationService._req_mm(fields, "thickness", member_id)
-        cover_mm = CadOrchestrationService._req_mm(fields, "clear_cover", member_id)
-        side_cover_mm = CadOrchestrationService._opt_mm(fields, "side_cover")
-        bar_dia = CadOrchestrationService._req_mm(fields, "bottom_bar_diameter", member_id)
-        bar_spacing = CadOrchestrationService._req_mm(fields, "bottom_bar_spacing", member_id)
+        width_mm = CadOrchestrationService._req_mm(fields, "width", member_id, project_default_units)
+        length_mm = CadOrchestrationService._req_mm(fields, "length", member_id, project_default_units)
+        thickness_mm = CadOrchestrationService._req_mm(fields, "thickness", member_id, project_default_units)
+        cover_mm = CadOrchestrationService._req_mm(fields, "clear_cover", member_id, project_default_units)
+        side_cover_mm = CadOrchestrationService._opt_mm(fields, "side_cover", project_default_units)
+        bar_dia = CadOrchestrationService._req_mm(fields, "bottom_bar_diameter", member_id, project_default_units)
+        bar_spacing = CadOrchestrationService._req_mm(fields, "bottom_bar_spacing", member_id, project_default_units)
 
         bar_marks = [r.field_value for r in multi.get("bar_mark", []) if r.field_value]
         bar_qtys = [
@@ -194,11 +214,12 @@ class CadOrchestrationService:
         member_id: str,
         fields: dict[str, ExtractedRecord],
         source_docs: list[str],
+        project_default_units: str = "mm",
     ) -> tuple[BeamDetailIR, dict[str, float], dict[str, ReinforcementSpec]]:
-        width_mm = CadOrchestrationService._req_mm(fields, "width", member_id)
-        depth_mm = CadOrchestrationService._req_mm(fields, "thickness", member_id)
-        span_mm = CadOrchestrationService._req_mm(fields, "length", member_id)
-        cover_mm = CadOrchestrationService._req_mm(fields, "clear_cover", member_id)
+        width_mm = CadOrchestrationService._req_mm(fields, "width", member_id, project_default_units)
+        depth_mm = CadOrchestrationService._req_mm(fields, "thickness", member_id, project_default_units)
+        span_mm = CadOrchestrationService._req_mm(fields, "length", member_id, project_default_units)
+        cover_mm = CadOrchestrationService._req_mm(fields, "clear_cover", member_id, project_default_units)
         bot_dia = CadOrchestrationService._req_mm(fields, "bottom_bar_diameter", member_id)
         bot_qty = CadOrchestrationService._opt_int(fields, "bottom_bar_quantity")
         if bot_qty is None:
@@ -305,10 +326,11 @@ class CadOrchestrationService:
         member_id: str,
         fields: dict[str, ExtractedRecord],
         source_docs: list[str],
+        project_default_units: str = "mm",
     ) -> tuple[ColumnDetailIR, dict[str, float], dict[str, ReinforcementSpec]]:
-        width_mm = CadOrchestrationService._req_mm(fields, "width", member_id)
-        depth_mm = CadOrchestrationService._req_mm(fields, "length", member_id)
-        cover_mm = CadOrchestrationService._req_mm(fields, "clear_cover", member_id)
+        width_mm = CadOrchestrationService._req_mm(fields, "width", member_id, project_default_units)
+        depth_mm = CadOrchestrationService._req_mm(fields, "length", member_id, project_default_units)
+        cover_mm = CadOrchestrationService._req_mm(fields, "clear_cover", member_id, project_default_units)
         bar_dia = CadOrchestrationService._req_mm(fields, "bottom_bar_diameter", member_id)
         bar_qty = CadOrchestrationService._opt_int(fields, "bar_quantity")
         if bar_qty is None or bar_qty < 4:
@@ -360,8 +382,9 @@ class CadOrchestrationService:
         owner_id: str,
         request: GenerateCadRequest,
     ) -> GeneratedDrawing:
-        await ProjectRepository.get_owned(db, project_id, owner_id)
+        project = await ProjectRepository.get_owned(db, project_id, owner_id)
         member_id = request.member_id.strip().upper()
+        project_default_units = project.default_units or "mm"
 
         # 1. Enforce strict backend eligibility gate (blocks INCOMPLETE, NEEDS_REVIEW, CONFLICTING_DATA, GENERATION_BLOCKED)
         eligibility = await check_member_cad_eligibility(
@@ -387,15 +410,25 @@ class CadOrchestrationService:
         # 2. Construct member-specific validated IR
         if request.drawing_type == "footing_reinforcement_detail":
             member_ir, dims, reinf_map = CadOrchestrationService._build_footing_ir(
-                member_id=member_id, fields=fields, multi=multi, source_docs=source_docs
+                member_id=member_id,
+                fields=fields,
+                multi=multi,
+                source_docs=source_docs,
+                project_default_units=project_default_units,
             )
         elif request.drawing_type == "beam_reinforcement_detail":
             member_ir, dims, reinf_map = CadOrchestrationService._build_beam_ir(
-                member_id=member_id, fields=fields, source_docs=source_docs
+                member_id=member_id,
+                fields=fields,
+                source_docs=source_docs,
+                project_default_units=project_default_units,
             )
         elif request.drawing_type == "column_reinforcement_detail":
             member_ir, dims, reinf_map = CadOrchestrationService._build_column_ir(
-                member_id=member_id, fields=fields, source_docs=source_docs
+                member_id=member_id,
+                fields=fields,
+                source_docs=source_docs,
+                project_default_units=project_default_units,
             )
         else:
             raise HTTPException(

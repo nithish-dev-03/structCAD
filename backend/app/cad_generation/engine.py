@@ -37,7 +37,9 @@ class CadGenerationEngine:
         self, ir: CADDrawingIR, output_path: Path
     ) -> tuple[dict[str, Any], list[BBSLineItem]]:
         doc = ezdxf.new("R2010", setup=True)
-        doc.header["$INSUNITS"] = {"mm": 4, "m": 6, "in": 1}.get(ir.units, 4)
+        # All modelspace CAD entities are generated strictly in millimeter coordinates ($INSUNITS = 4)
+        # so geometry, bar spacing, and BBS cut lengths remain 1:1 consistent regardless of display unit.
+        doc.header["$INSUNITS"] = 4
         layers = setup_layers(doc, ir.layer_standard)
         msp = doc.modelspace()
 
@@ -51,6 +53,8 @@ class CadGenerationEngine:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         doc.saveas(str(output_path))
         report = validate_dxf_file(output_path, list(layers.values()))
+        report["cad_modelspace_units"] = "mm"
+        report["requested_display_units"] = ir.units
         return report, bbs_items
 
     def _render_footing_detail(

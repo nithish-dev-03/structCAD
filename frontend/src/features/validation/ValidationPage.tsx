@@ -1,9 +1,10 @@
 import React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ShieldCheck, AlertOctagon, CheckCircle2, PlusCircle } from "lucide-react";
+import { ShieldCheck, AlertOctagon, CheckCircle2, PlusCircle, Info, AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 import { documentService, workflowService } from "@/services/projectService";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label } from "@/components/ui/input";
@@ -13,8 +14,13 @@ import { StatusBadge } from "@/components/common/StatusBadge";
 
 const TASK_TYPES = [
   { value: "footing_reinforcement_detail", label: "Footing Reinforcement Detailing" },
-  { value: "beam_reinforcement_detail", label: "Beam Reinforcement Detailing" },
-  { value: "column_reinforcement_detail", label: "Column Reinforcement Detailing" },
+  { value: "beam_reinforcement_detail", label: "Beam / Girder Reinforcement Detailing" },
+  { value: "column_reinforcement_detail", label: "Column / Pier Reinforcement Detailing" },
+  { value: "deck_slab_reinforcement_detail", label: "Deck Slab Reinforcement Validation" },
+  { value: "pile_cap_reinforcement_detail", label: "Pile Cap Reinforcement Validation" },
+  { value: "bored_pile_reinforcement_detail", label: "Bored Pile Reinforcement Validation" },
+  { value: "abutment_reinforcement_detail", label: "Abutment Reinforcement Validation" },
+  { value: "all_members_validation", label: "All Structural Members Validation" },
   { value: "architectural_plan_review", label: "Architectural Layout Review Only" },
 ];
 
@@ -22,6 +28,8 @@ export function ValidationPage() {
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
   const queryClient = useQueryClient();
   const [taskType, setTaskType] = React.useState("footing_reinforcement_detail");
+  const [selectedMembers, setSelectedMembers] = React.useState<string[]>([]);
+  const [confirmTypeByMember, setConfirmTypeByMember] = React.useState<Record<string, string>>({});
 
   const [memberId, setMemberId] = React.useState("F1");
   const [memberType, setMemberType] = React.useState("isolated_footing");
@@ -30,19 +38,49 @@ export function ValidationPage() {
   const [unit, setUnit] = React.useState("mm");
 
   const { data: validation, isLoading } = useQuery({
-    queryKey: ["validation", activeProjectId, taskType],
-    queryFn: () => workflowService.getValidation(activeProjectId!, taskType),
+    queryKey: ["validation", activeProjectId, taskType, selectedMembers],
+    queryFn: () =>
+      workflowService.getValidation(
+        activeProjectId!,
+        taskType,
+        selectedMembers.length > 0 ? selectedMembers : undefined
+      ),
     enabled: Boolean(activeProjectId),
   });
 
   const runValidationMutation = useMutation({
-    mutationFn: () => workflowService.validateProject(activeProjectId!, taskType),
+    mutationFn: () =>
+      workflowService.validateProject(
+        activeProjectId!,
+        taskType,
+        selectedMembers.length > 0 ? selectedMembers : undefined
+      ),
     onSuccess: (res) => {
-      queryClient.setQueryData(["validation", activeProjectId, taskType], res);
+      queryClient.setQueryData(
+        ["validation", activeProjectId, taskType, selectedMembers],
+        res
+      );
       toast.success(`Deterministic validation completed: ${res.overall_status}`);
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Validation failed");
+    },
+  });
+
+  const confirmClassificationMutation = useMutation({
+    mutationFn: ({ mId, mType }: { mId: string; mType: string }) =>
+      workflowService.confirmMemberClassification(activeProjectId!, mId, {
+        member_type: mType,
+        notes: "Confirmed by engineer in Completeness & Validation",
+      }),
+    onSuccess: (updated) => {
+      queryClient.invalidateQueries({ queryKey: ["validation", activeProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["members-registry", activeProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["cad-eligibility", activeProjectId] });
+      toast.success(`Confirmed ${updated.member_id} as ${updated.member_type_label}`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to confirm classification");
     },
   });
 
@@ -87,9 +125,12 @@ export function ValidationPage() {
           <div className="flex items-center gap-2">
             <Select
               aria-label="Target Engineering Task"
-              className="w-64"
+              className="w-72"
               value={taskType}
-              onChange={(e) => setTaskType(e.target.value)}
+              onChange={(e) => {
+                setTaskType(e.target.value);
+                setSelectedMembers([]);
+              }}
             >
               {TASK_TYPES.map((t) => (
                 <option key={t.value} value={t.value}>
@@ -146,6 +187,236 @@ export function ValidationPage() {
               </CardContent>
             </Card>
           </div>
+
+          {(validation.members_needing_classification_review?.length ?? 0) > 0 && (
+            <Card className="border-amber-200 dark:border-amber-900">
+              <CardHeader className="pb-2">
+                <CardTitle className="flex items-center gap-2 text-sm text-amber-900 dark:text-amber-200">
+                  <AlertTriangle className="h-4 w-4 text-amber-600" />
+                  Ambiguous or Unknown Member Classifications Requiring Human Review
+                </CardTitle>
+                <CardDescription>
+                  These members could not proceed automatically because classification confidence is low or source evidence conflicts.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-2 text-xs">
+                {validation.members_needing_classification_review!.map((item) => {
+                  const chosenType =
+                    confirmTypeByMember[item.member_id] ||
+                    (item.member_type !== "unknown" ? item.member_type : "isolated_footing");
+                  return (
+                    <div key={item.member_id} className="space-y-2 rounded-md border p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono font-semibold">
+                          {item.member_id} — {item.member_type_label} ({Math.round(item.confidence * 100)}% conf)
+                        </span>
+                        <Badge variant="warning">Classification Review</Badge>
+                      </div>
+                      {item.review_reason && (
+                        <p className="text-muted-foreground">{item.review_reason}</p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <Select
+                          aria-label={`Assign type for ${item.member_id}`}
+                          className="h-8 w-52 text-xs"
+                          value={chosenType}
+                          onChange={(e) =>
+                            setConfirmTypeByMember((prev) => ({
+                              ...prev,
+                              [item.member_id]: e.target.value,
+                            }))
+                          }
+                        >
+                          <option value="isolated_footing">Footing (Isolated / Pad)</option>
+                          <option value="deck_slab">Deck Slab</option>
+                          <option value="longitudinal_girder">Longitudinal Girder</option>
+                          <option value="beam">Beam</option>
+                          <option value="cross_beam">Cross Beam</option>
+                          <option value="column">Column</option>
+                          <option value="pier">Pier / Pier Column</option>
+                          <option value="pile_cap">Pile Cap</option>
+                          <option value="bored_pile">Bored Pile</option>
+                          <option value="abutment">Abutment</option>
+                        </Select>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={confirmClassificationMutation.isPending}
+                          onClick={() =>
+                            confirmClassificationMutation.mutate({
+                              mId: item.member_id,
+                              mType: chosenType,
+                            })
+                          }
+                        >
+                          Confirm Classification
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </CardContent>
+            </Card>
+          )}
+
+          {((validation.compatible_members?.length ?? 0) > 0 ||
+            (validation.excluded_members?.length ?? 0) > 0) && (
+            <div className="grid gap-6 lg:grid-cols-2">
+              <Card>
+                <CardHeader>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <CardTitle>
+                        Compatible Members ({validation.compatible_members?.length ?? 0})
+                      </CardTitle>
+                      <CardDescription>
+                        Evaluated using member-specific requirements for {taskType.replace(/_/g, " ")}
+                      </CardDescription>
+                    </div>
+                    {selectedMembers.length > 0 && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setSelectedMembers([])}
+                      >
+                        Show All Compatible
+                      </Button>
+                    )}
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-3 text-xs">
+                  {!validation.compatible_members || validation.compatible_members.length === 0 ? (
+                    <div className="rounded-md border border-amber-200 bg-amber-50/40 p-3 text-amber-900 dark:border-amber-900 dark:bg-amber-950/20 dark:text-amber-200">
+                      No compatible members found for this task. See excluded members alongside to switch tasks or verify member classification.
+                    </div>
+                  ) : (
+                    validation.compatible_members.map((m) => {
+                      const isChecked = selectedMembers.includes(m.member_id);
+                      return (
+                        <div key={m.member_id} className="space-y-2 rounded-md border p-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="flex cursor-pointer items-center gap-2 font-mono font-semibold">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={(e) =>
+                                  setSelectedMembers((prev) =>
+                                    e.target.checked
+                                      ? [...prev, m.member_id]
+                                      : prev.filter((id) => id !== m.member_id)
+                                  )
+                                }
+                                className="h-3.5 w-3.5 rounded border-input accent-primary"
+                              />
+                              <span>{m.member_id}</span>
+                              <Badge variant="outline">{m.member_type_label}</Badge>
+                              <span className="font-sans text-[11px] font-normal text-muted-foreground">
+                                {Math.round(m.classification_confidence * 100)}% conf
+                              </span>
+                            </label>
+                            {m.status && <StatusBadge status={m.status} />}
+                          </div>
+
+                          <div className="text-[11px] text-muted-foreground">
+                            <span className="font-medium text-foreground">Applicable schema:</span>{" "}
+                            {m.applicable_requirements.join(", ") || "None"}
+                          </div>
+
+                          {m.extracted_values.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {m.extracted_values.map((ev) => (
+                                <span
+                                  key={ev.record_id}
+                                  title={`Source: ${ev.source_reference ?? "unknown"} (${ev.verification_status})`}
+                                  className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 font-mono text-[11px]"
+                                >
+                                  <span>
+                                    {ev.field_name}={ev.value}
+                                    {ev.unit ? ` ${ev.unit}` : ""}
+                                  </span>
+                                  <span className="text-[10px] text-muted-foreground">
+                                    [{ev.verification_status}]
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {m.missing_fields.length > 0 && (
+                            <div className="text-[11px] text-destructive">
+                              Missing: {m.missing_fields.map((mf) => mf.field_name).join(", ")}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader>
+                  <CardTitle>
+                    Excluded / Incompatible Members ({validation.excluded_members?.length ?? 0})
+                  </CardTitle>
+                  <CardDescription>
+                    Incompatible member categories are not given unrelated task requirements; each explains its exclusion reason.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3 text-xs max-h-[28rem] overflow-y-auto">
+                  {!validation.excluded_members || validation.excluded_members.length === 0 ? (
+                    <p className="text-muted-foreground">No excluded members for this task.</p>
+                  ) : (
+                    validation.excluded_members.map((m) => (
+                      <div key={m.member_id} className="space-y-2 rounded-md border p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 font-mono font-semibold">
+                            <span>{m.member_id}</span>
+                            <Badge variant="secondary">{m.member_type_label}</Badge>
+                            <span className="font-sans text-[11px] font-normal text-muted-foreground">
+                              {Math.round(m.classification_confidence * 100)}% conf
+                            </span>
+                          </div>
+                          {m.applicable_task && m.applicable_task !== taskType && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2 text-[11px]"
+                              onClick={() => {
+                                setTaskType(m.applicable_task!);
+                                setSelectedMembers([m.member_id]);
+                              }}
+                            >
+                              Validate {m.member_id} as {m.member_type_label}
+                            </Button>
+                          )}
+                        </div>
+                        <p className="flex items-start gap-1.5 text-[11px] text-amber-800 dark:text-amber-300">
+                          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>{m.exclusion_reason}</span>
+                        </p>
+                        {m.applicable_requirements.length > 0 && (
+                          <div className="text-[11px] text-muted-foreground">
+                            <span className="font-medium text-foreground">
+                              Member-specific schema ({m.member_type_label}):
+                            </span>{" "}
+                            {m.applicable_requirements.join(", ")}
+                          </div>
+                        )}
+                        {m.conflicts.length > 0 && (
+                          <div className="text-[11px] text-destructive">
+                            Conflicts: {m.conflicts.map((c) => c.message).join(" | ")}
+                          </div>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </CardContent>
+              </Card>
+            </div>
+          )}
 
           <div className="grid gap-6 lg:grid-cols-2">
             <Card>
@@ -251,9 +522,16 @@ export function ValidationPage() {
                     value={memberType}
                     onChange={(e) => setMemberType(e.target.value)}
                   >
-                    <option value="isolated_footing">Isolated Footing</option>
+                    <option value="isolated_footing">Footing (Isolated / Pad)</option>
+                    <option value="deck_slab">Deck Slab</option>
+                    <option value="longitudinal_girder">Longitudinal Girder</option>
                     <option value="beam">Beam</option>
+                    <option value="cross_beam">Cross Beam</option>
                     <option value="column">Column</option>
+                    <option value="pier">Pier / Pier Column</option>
+                    <option value="pile_cap">Pile Cap</option>
+                    <option value="bored_pile">Bored Pile</option>
+                    <option value="abutment">Abutment</option>
                   </Select>
                 </div>
                 <div className="space-y-1">

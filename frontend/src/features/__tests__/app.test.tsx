@@ -293,13 +293,33 @@ describe("Frontend Foundation & Core Workflows", () => {
 
   it("renders CAD eligibility blocking notice and DXF preview viewer", async () => {
     vi.spyOn(apiClient, "apiRequest").mockImplementation(async (path: string) => {
+      if (path.includes("/members") && !path.includes("/eligibility")) {
+        return [
+          {
+            member_id: "F1",
+            member_type: "isolated_footing",
+            member_type_label: "Footing",
+            classification_source: "engineer_confirmed",
+            classification_confidence: 1.0,
+            classification_status: "confirmed",
+            supporting_sources: ["F1_schedule.xlsx"],
+            review_status: "approved",
+            needs_human_review: false,
+            review_reason: null,
+          },
+        ];
+      }
       if (path.includes("/extractions")) return [];
       if (path.includes("/eligibility")) {
         return {
           eligible: false,
           status: "NEEDS_REVIEW",
+          eligibility_code: "UNVERIFIED_DATA",
+          member_found: true,
           member_id: "F1",
           drawing_type: "footing_reinforcement_detail",
+          member_type: "isolated_footing",
+          classification_confidence: 1.0,
           reasons: ["Unverified / review-pending fields: clear_cover"],
           missing_fields: [],
           unverified_fields: [],
@@ -495,5 +515,58 @@ describe("Frontend Foundation & Core Workflows", () => {
         })
       );
     });
+  });
+
+  it("displays compatible and excluded bridge members with exclusion reasons in ValidationPage", async () => {
+    vi.spyOn(apiClient, "apiRequest").mockResolvedValueOnce({
+      project_id: "proj-1",
+      task_type: "footing_reinforcement_detail",
+      overall_status: "Generation Blocked",
+      available_inputs: [],
+      required_inputs: ["width", "length", "thickness", "clear_cover", "bottom_bar_diameter", "bottom_bar_spacing"],
+      missing_items: [],
+      validation_results: [
+        {
+          id: "v-1",
+          project_id: "proj-1",
+          task_type: "footing_reinforcement_detail",
+          member_id: null,
+          rule_code: "NO_COMPATIBLE_MEMBERS",
+          status: "failed",
+          message: "No structural members compatible with 'Footing Reinforcement Detailing' were found.",
+          details: null,
+          created_at: "2026-12-18T12:00:00Z",
+        },
+      ],
+      conflict_count: 0,
+      unverified_count: 0,
+      compatible_members: [],
+      excluded_members: [
+        {
+          member_id: "G1-S1",
+          member_type: "longitudinal_girder",
+          member_type_label: "Longitudinal Girder",
+          classification_confidence: 0.96,
+          needs_classification_review: false,
+          exclusion_reason: "Excluded from 'Footing Reinforcement Detailing': classified as Longitudinal Girder.",
+          applicable_task: "beam_reinforcement_detail",
+          applicable_requirements: ["width", "thickness", "length", "anchorage_length"],
+          available_fields: ["width", "thickness"],
+          missing_fields: [{ field_name: "stirrup_diameter", description: "Girder stirrup diameter (mm) is required." }],
+          conflicts: [],
+          failed_rules: [],
+          extracted_values: [],
+        },
+      ],
+      members_needing_classification_review: [],
+    });
+
+    renderWithProviders(<ValidationPage />);
+    expect(await screen.findByText(/excluded \/ incompatible members \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText("G1-S1")).toBeInTheDocument();
+    expect(screen.getByText(/classified as longitudinal girder/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /validate g1-s1 as longitudinal girder/i })
+    ).toBeInTheDocument();
   });
 });

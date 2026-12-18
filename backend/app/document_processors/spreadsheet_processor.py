@@ -14,36 +14,55 @@ from app.document_processors.base import (
     DocumentProcessor,
     ParsedDocumentResult,
 )
+from app.engineering.member_taxonomy import normalize_member_type
 
 MEMBER_HEADERS = {"member", "member_id", "footing", "footing_id", "mark", "id", "element"}
-TYPE_HEADERS = {"member_type", "type", "element_type"}
+TYPE_HEADERS = {"member_type", "type", "element_type", "category"}
 
 HEADER_FIELD_MAP = {
     "width": ("width", "mm"),
+    "width_mm": ("width", "mm"),
     "b": ("width", "mm"),
     "length": ("length", "mm"),
+    "length_mm": ("length", "mm"),
     "l": ("length", "mm"),
     "depth": ("thickness", "mm"),
+    "depth_mm": ("thickness", "mm"),
     "thickness": ("thickness", "mm"),
+    "thickness_mm": ("thickness", "mm"),
     "h": ("thickness", "mm"),
+    "depth_or_dia_mm": ("depth_or_dia", "mm"),
     "cover": ("clear_cover", "mm"),
+    "cover_mm": ("clear_cover", "mm"),
     "clear_cover": ("clear_cover", "mm"),
+    "clear_cover_mm": ("clear_cover", "mm"),
     "concrete": ("concrete_grade", None),
     "concrete_grade": ("concrete_grade", None),
     "steel_grade": ("steel_grade", None),
     "bottom_dia": ("bottom_bar_diameter", "mm"),
+    "bottom_dia_mm": ("bottom_bar_diameter", "mm"),
     "bottom_bar_diameter": ("bottom_bar_diameter", "mm"),
     "bar_dia": ("bottom_bar_diameter", "mm"),
+    "bar_dia_mm": ("bottom_bar_diameter", "mm"),
     "diameter": ("bottom_bar_diameter", "mm"),
+    "diameter_mm": ("diameter", "mm"),
     "spacing": ("bottom_bar_spacing", "mm"),
+    "spacing_mm": ("bottom_bar_spacing", "mm"),
     "bottom_spacing": ("bottom_bar_spacing", "mm"),
     "bottom_bar_spacing": ("bottom_bar_spacing", "mm"),
     "top_dia": ("top_bar_diameter", "mm"),
+    "top_dia_mm": ("top_bar_diameter", "mm"),
     "top_spacing": ("top_bar_spacing", "mm"),
+    "top_spacing_mm": ("top_bar_spacing", "mm"),
     "bar_mark": ("bar_mark", None),
     "bar_mark_no": ("bar_mark", None),
     "bar_length": ("cut_length", "mm"),
     "cut_length": ("cut_length", "mm"),
+    "cut_length_mm": ("cut_length", "mm"),
+    "lap_or_coupler": ("lap_or_coupler_length", "mm"),
+    "lap_or_coupler_mm": ("lap_or_coupler_length", "mm"),
+    "coupler_length": ("lap_or_coupler_length", "mm"),
+    "anchorage_length": ("anchorage_length", "mm"),
     "shape_code": ("shape_code", None),
     "quantity": ("bar_quantity", "nos"),
     "qty": ("bar_quantity", "nos"),
@@ -78,17 +97,39 @@ def _find_header_row_idx(rows: list[list[object]]) -> int:
     return best_idx if best_score >= 2 else 0
 
 
-def _infer_member_type(member_id: str | None) -> str | None:
+def _infer_member_type(member_id: str | None, source_prefix: str = "") -> str | None:
+    """Infer member type ONLY when corroborated by filename/sheet context or unambiguous F-footing prefix."""
     if not member_id:
         return None
     upper = member_id.upper()
-    if "FOOTING" in upper or re.match(r"^(?:CF|F)\d+\b", upper):
+    ctx = source_prefix.lower()
+    if "FOOTING" in upper or (
+        re.match(r"^(?:CF|F)\d+\b", upper) and ("footing" in ctx or "f1" in ctx or "schedule" in ctx)
+    ):
         return "isolated_footing"
-    if "COLUMN" in upper or re.match(r"^C\d+\b", upper):
+    if "COLUMN" in upper and "column" in ctx:
         return "column"
-    if "BEAM" in upper or re.match(r"^B\d+\b", upper):
+    if "BEAM" in upper and "beam" in ctx:
         return "beam"
     return None
+
+
+def _resolve_context_field(
+    canonical_field: str, member_type: str | None
+) -> str:
+    """Map polymorphic schedule columns (e.g., depth_or_dia_mm) cleanly using member type."""
+    mtype = normalize_member_type(member_type)
+    if canonical_field == "depth_or_dia":
+        if mtype == "abutment":
+            return "stem_height"
+        if mtype in {"pile_cap", "pier", "column", "longitudinal_girder", "cross_beam", "beam", "deck_slab"}:
+            return "length" if mtype in {"pile_cap", "pier", "column"} else "thickness"
+        if mtype == "bored_pile":
+            return "length"
+        return "thickness"
+    if canonical_field == "width" and mtype == "bored_pile":
+        return "diameter"
+    return canonical_field
 
 
 def _rows_to_candidates(
@@ -132,11 +173,19 @@ def _rows_to_candidates(
             last_member_id = raw_member
         member_id = raw_member or last_member_id
 
-        member_type = (
+        raw_member_type = (
             str(row[type_col_idx]).strip()
             if type_col_idx is not None and type_col_idx < len(row) and row[type_col_idx]
             else None
-        ) or _infer_member_type(member_id)
+        )
+        normalized_explicit = (
+            normalize_member_type(raw_member_type) if raw_member_type else "unknown"
+        )
+        member_type = (
+            normalized_explicit
+            if raw_member_type and normalized_explicit != "unknown"
+            else (raw_member_type or _infer_member_type(member_id, source_prefix))
+        )
 
         for col_idx, header in enumerate(headers):
             if col_idx >= len(row) or header not in HEADER_FIELD_MAP:
@@ -144,7 +193,8 @@ def _rows_to_candidates(
             val = row[col_idx]
             if val is None or str(val).strip() == "":
                 continue
-            canonical_field, default_unit = HEADER_FIELD_MAP[header]
+            raw_canonical, default_unit = HEADER_FIELD_MAP[header]
+            canonical_field = _resolve_context_field(raw_canonical, member_type)
             candidates.append(
                 CandidateExtraction(
                     member_id=member_id,
@@ -153,7 +203,7 @@ def _rows_to_candidates(
                     field_value=str(val).strip(),
                     unit=default_unit,
                     source_reference=f"{source_prefix}:row={row_num}:col={header}",
-                    original_text=str(val).strip(),
+                    original_text=f"{raw_member_type or ''}={val}".strip("=") if raw_member_type else str(val).strip(),
                     extraction_method="deterministic_parser",
                     confidence=1.0,
                     is_inferred=False,

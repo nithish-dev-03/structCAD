@@ -82,6 +82,7 @@ class ValidationResultRead(BaseModel):
 
 class ValidationRequest(BaseModel):
     task_type: str = Field(default="footing_reinforcement_detail", max_length=64)
+    selected_members: Optional[list[str]] = None
 
 
 class ValidationSummary(BaseModel):
@@ -94,6 +95,9 @@ class ValidationSummary(BaseModel):
     validation_results: list[ValidationResultRead]
     conflict_count: int
     unverified_count: int
+    compatible_members: list[dict[str, Any]] = Field(default_factory=list)
+    excluded_members: list[dict[str, Any]] = Field(default_factory=list)
+    members_needing_classification_review: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ProcessRequest(BaseModel):
@@ -127,9 +131,27 @@ class ProcessingJobRead(BaseModel):
 class GenerateCadRequest(BaseModel):
     member_id: str = Field(min_length=1, max_length=64)
     drawing_type: str = Field(default="footing_reinforcement_detail", max_length=64)
-    units: Literal["mm", "m", "in"] = "mm"
+    units: Literal["mm", "m", "in", "ft"] = "mm"
     layer_standard: str = Field(default="AIA_STRUCTURAL", max_length=64)
     scale: str = Field(default="1:25", max_length=16)
+
+
+class MemberClassificationConfirmRequest(BaseModel):
+    member_type: str = Field(min_length=1, max_length=64)
+    notes: Optional[str] = None
+
+
+class MemberRegistryEntryRead(BaseModel):
+    member_id: str
+    member_type: str
+    member_type_label: str
+    classification_source: str
+    classification_confidence: float
+    classification_status: str
+    supporting_sources: list[str] = Field(default_factory=list)
+    review_status: str
+    needs_human_review: bool
+    review_reason: Optional[str] = None
 
 
 class MemberEligibilityResponse(BaseModel):
@@ -141,14 +163,26 @@ class MemberEligibilityResponse(BaseModel):
         "GENERATION_BLOCKED",
         "CAD_READY",
     ]
+    eligibility_code: str = "CAD_READY"
+    member_found: bool = True
     member_id: str
     drawing_type: str
+    member_type: str = "unknown"
+    classification_confidence: float = 0.0
+    classification_status: str = "pending_review"
+    classification_source: str = "unclassified"
+    review_status: str = "pending"
+    needs_classification_review: bool = False
+    supporting_sources: list[str] = Field(default_factory=list)
     reasons: list[str]
     missing_fields: list[dict[str, Any]]
     unverified_fields: list[dict[str, Any]]
     conflicts: list[dict[str, Any]]
     failed_rules: list[dict[str, Any]]
-    source_documents: list[str]
+    unit_errors: list[dict[str, Any]] = Field(default_factory=list)
+    missing_source_documents: list[dict[str, Any]] = Field(default_factory=list)
+    field_provenance: list[dict[str, Any]] = Field(default_factory=list)
+    source_documents: list[str] = Field(default_factory=list)
 
 
 class GeneratedDrawingRead(BaseModel):

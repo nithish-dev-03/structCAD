@@ -8,6 +8,7 @@ import type {
   ExtractedRecord,
   GeneratedDrawing,
   MemberEligibilityResponse,
+  MemberRegistryEntry,
   ProcessingJob,
   Project,
   ReviewRecord,
@@ -169,15 +170,43 @@ export const workflowService = {
   cancelJob: (jobId: string) =>
     apiRequest<ProcessingJob>(`/jobs/${jobId}/cancel`, { method: "POST" }),
 
-  validateProject: (projectId: string, task_type: string) =>
+  validateProject: (projectId: string, task_type: string, selected_members?: string[]) =>
     apiRequest<ValidationSummary>(`/projects/${projectId}/validate`, {
       method: "POST",
-      body: JSON.stringify({ task_type }),
+      body: JSON.stringify({
+        task_type,
+        ...(selected_members && selected_members.length > 0 ? { selected_members } : {}),
+      }),
     }),
 
-  getValidation: (projectId: string, taskType = "footing_reinforcement_detail") =>
-    apiRequest<ValidationSummary>(
-      `/projects/${projectId}/validation?task_type=${encodeURIComponent(taskType)}`
+  getValidation: (
+    projectId: string,
+    taskType = "footing_reinforcement_detail",
+    selectedMembers?: string[]
+  ) => {
+    const params = new URLSearchParams({ task_type: taskType });
+    if (selectedMembers) {
+      selectedMembers.forEach((m) => params.append("selected_members", m));
+    }
+    return apiRequest<ValidationSummary>(
+      `/projects/${projectId}/validation?${params.toString()}`
+    );
+  },
+
+  listMembers: (projectId: string) =>
+    apiRequest<MemberRegistryEntry[]>(`/projects/${projectId}/members`),
+
+  confirmMemberClassification: (
+    projectId: string,
+    memberId: string,
+    payload: { member_type: string; notes?: string }
+  ) =>
+    apiRequest<MemberRegistryEntry>(
+      `/projects/${projectId}/members/${encodeURIComponent(memberId)}/confirm-classification`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
     ),
 };
 

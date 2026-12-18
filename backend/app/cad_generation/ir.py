@@ -160,7 +160,7 @@ class CADDrawingIR(BaseModel):
         "column_reinforcement_detail",
     ]
     member_id: str
-    units: Literal["mm", "m", "in"] = "mm"
+    units: Literal["mm", "m", "in", "ft"] = "mm"
     layer_standard: str = "AIA_STRUCTURAL"
     scale: str = "1:25"
     concrete_grade: Optional[str] = None
