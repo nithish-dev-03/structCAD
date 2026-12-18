@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "storage/uploads"
     GENERATED_DIR: str = "storage/generated"
     MAX_UPLOAD_SIZE_MB: int = 100
+    BULK_EXTRACTION_MAX_RECORDS: int = 50000
+    BULK_EXTRACTION_CHUNK_SIZE: int = 500
+    DEFAULT_PAGE_SIZE: int = 25
+    MAX_PAGE_SIZE: int = 500
 
     CORS_ORIGINS: str = "http://localhost:5173"
 

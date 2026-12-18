@@ -74,7 +74,11 @@ class GeneratedDrawing(Base, TimestampMixin):
 
 class GeneratedSchedule(Base, TimestampMixin):
     __tablename__ = "generated_schedules"
-    __table_args__ = (Index("ix_gen_schedules_project_owner", "project_id", "owner_id"),)
+    __table_args__ = (
+        Index("ix_gen_schedules_project_owner", "project_id", "owner_id"),
+        Index("ix_gen_schedules_project_owner_barmark", "project_id", "owner_id", "bar_mark", "id"),
+        Index("ix_gen_schedules_project_member", "project_id", "owner_id", "member_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     project_id: Mapped[str] = mapped_column(

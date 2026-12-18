@@ -2,13 +2,15 @@ import asyncio
 import hashlib
 import uuid
 from pathlib import Path
+from typing import Any
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import delete, select
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.security import safe_resolve_path
+from app.db.pagination import paginate_scalars
 from app.document_processors.base import OCRProvider
 from app.document_processors.classifier import (
     DocumentClassifier,
@@ -19,6 +21,8 @@ from app.document_processors.registry import ProcessorRegistry
 from app.models.engineering import ExtractedRecord
 from app.models.project import Document, DocumentChunk, DocumentVersion
 from app.repositories.project_repo import ProjectRepository
+from app.schemas.engineering import BulkExtractionStatusUpdate
+from app.schemas.pagination import PaginationMeta
 from app.services.audit_service import record_audit_log
 
 
@@ -301,6 +305,33 @@ class DocumentService:
         await db.commit()
 
     @staticmethod
+    def _build_document_filters(
+        project_id: str,
+        owner_id: str,
+        *,
+        search: str | None = None,
+        category: str | None = None,
+        processing_status: str | None = None,
+    ) -> list[Any]:
+        clauses: list[Any] = [
+            Document.project_id == project_id,
+            Document.owner_id == owner_id,
+        ]
+        if search and search.strip():
+            clauses.append(Document.filename.ilike(f"%{search.strip()}%"))
+        if category and category.strip() and category.strip().lower() != "all":
+            clauses.append(Document.category == category.strip())
+        if processing_status and processing_status.strip() and processing_status.strip().lower() != "all":
+            st = processing_status.strip()
+            if st == "attention":
+                clauses.append(
+                    Document.processing_status.in_(["partial_support", "ocr_required", "failed"])
+                )
+            else:
+                clauses.append(Document.processing_status == st)
+        return clauses
+
+    @staticmethod
     async def list_by_project(
         db: AsyncSession, *, project_id: str, owner_id: str
     ) -> list[Document]:
@@ -310,7 +341,277 @@ class DocumentService:
                 await db.scalars(
                     select(Document)
                     .where(Document.project_id == project_id, Document.owner_id == owner_id)
-                    .order_by(Document.created_at.desc())
+                    .order_by(Document.created_at.desc(), Document.id.desc())
                 )
             ).all()
         )
+
+    @staticmethod
+    async def list_by_project_paginated(
+        db: AsyncSession,
+        *,
+        project_id: str,
+        owner_id: str,
+        page: int,
+        page_size: int,
+        search: str | None = None,
+        category: str | None = None,
+        processing_status: str | None = None,
+    ) -> tuple[list[Document], PaginationMeta, dict[str, Any]]:
+        await ProjectRepository.get_owned(db, project_id, owner_id)
+        clauses = DocumentService._build_document_filters(
+            project_id,
+            owner_id,
+            search=search,
+            category=category,
+            processing_status=processing_status,
+        )
+        stmt = (
+            select(Document)
+            .where(*clauses)
+            .order_by(Document.created_at.desc(), Document.id.desc())
+        )
+        rows, pagination = await paginate_scalars(db, stmt=stmt, page=page, page_size=page_size)
+
+        agg_row = (
+            await db.execute(
+                select(
+                    func.count(Document.id),
+                    func.sum(case((Document.processing_status == "parsed", 1), else_=0)),
+                    func.sum(
+                        case(
+                            (Document.processing_status.in_(["partial_support", "ocr_required", "failed"]), 1),
+                            else_=0,
+                        )
+                    ),
+                    func.sum(case((Document.processing_status == "failed", 1), else_=0)),
+                ).where(Document.project_id == project_id, Document.owner_id == owner_id)
+            )
+        ).one()
+        summary = {
+            "total_all": int(agg_row[0] or 0),
+            "parsed_count": int(agg_row[1] or 0),
+            "attention_count": int(agg_row[2] or 0),
+            "failed_count": int(agg_row[3] or 0),
+        }
+        return rows, pagination, summary
+
+    @staticmethod
+    def build_extraction_filters(
+        project_id: str,
+        owner_id: str,
+        *,
+        search: str | None = None,
+        verification_status: str | None = None,
+        is_inferred: bool | None = None,
+        member_id: str | None = None,
+        field_name: str | None = None,
+    ) -> list[Any]:
+        clauses: list[Any] = [
+            ExtractedRecord.project_id == project_id,
+            ExtractedRecord.owner_id == owner_id,
+        ]
+        if search and search.strip():
+            pat = f"%{search.strip()}%"
+            clauses.append(
+                or_(
+                    ExtractedRecord.member_id.ilike(pat),
+                    ExtractedRecord.field_name.ilike(pat),
+                    ExtractedRecord.field_value.ilike(pat),
+                    ExtractedRecord.source_reference.ilike(pat),
+                )
+            )
+        if verification_status and verification_status.strip() and verification_status.strip().lower() != "all":
+            clauses.append(ExtractedRecord.verification_status == verification_status.strip())
+        if is_inferred is not None:
+            clauses.append(ExtractedRecord.is_inferred.is_(bool(is_inferred)))
+        if member_id and member_id.strip():
+            clauses.append(func.upper(ExtractedRecord.member_id) == member_id.strip().upper())
+        if field_name and field_name.strip():
+            clauses.append(ExtractedRecord.field_name == field_name.strip())
+        return clauses
+
+    @staticmethod
+    async def list_extractions_paginated(
+        db: AsyncSession,
+        *,
+        project_id: str,
+        owner_id: str,
+        page: int,
+        page_size: int,
+        search: str | None = None,
+        verification_status: str | None = None,
+        is_inferred: bool | None = None,
+        member_id: str | None = None,
+        field_name: str | None = None,
+    ) -> tuple[list[ExtractedRecord], PaginationMeta, dict[str, Any]]:
+        await ProjectRepository.get_owned(db, project_id, owner_id)
+        clauses = DocumentService.build_extraction_filters(
+            project_id,
+            owner_id,
+            search=search,
+            verification_status=verification_status,
+            is_inferred=is_inferred,
+            member_id=member_id,
+            field_name=field_name,
+        )
+        stmt = (
+            select(ExtractedRecord)
+            .where(*clauses)
+            .order_by(ExtractedRecord.created_at.desc(), ExtractedRecord.id.desc())
+        )
+        rows, pagination = await paginate_scalars(db, stmt=stmt, page=page, page_size=page_size)
+
+        agg_row = (
+            await db.execute(
+                select(
+                    func.count(ExtractedRecord.id),
+                    func.sum(case((ExtractedRecord.is_inferred.is_(False), 1), else_=0)),
+                    func.sum(
+                        case(
+                            (
+                                or_(
+                                    ExtractedRecord.is_inferred.is_(True),
+                                    ExtractedRecord.verification_status == "unverified",
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    func.sum(case((ExtractedRecord.verification_status == "verified", 1), else_=0)),
+                    func.sum(case((ExtractedRecord.verification_status == "unverified", 1), else_=0)),
+                ).where(
+                    ExtractedRecord.project_id == project_id,
+                    ExtractedRecord.owner_id == owner_id,
+                )
+            )
+        ).one()
+        summary = {
+            "total_all": int(agg_row[0] or 0),
+            "direct_facts_count": int(agg_row[1] or 0),
+            "inferred_or_unverified_count": int(agg_row[2] or 0),
+            "verified_count": int(agg_row[3] or 0),
+            "unverified_count": int(agg_row[4] or 0),
+        }
+        return rows, pagination, summary
+
+    @staticmethod
+    async def bulk_update_extractions(
+        db: AsyncSession,
+        *,
+        project_id: str,
+        owner_id: str,
+        payload: BulkExtractionStatusUpdate,
+    ) -> dict[str, Any]:
+        """Process bulk verification/status updates safely in chunks inside a single transaction."""
+        await ProjectRepository.get_owned(db, project_id, owner_id)
+        settings = get_settings()
+        max_records = max(1, settings.BULK_EXTRACTION_MAX_RECORDS)
+        chunk_size = max(1, settings.BULK_EXTRACTION_CHUNK_SIZE)
+
+        if payload.selection_scope == "all_matching":
+            f = payload.filters
+            clauses = DocumentService.build_extraction_filters(
+                project_id,
+                owner_id,
+                search=f.search if f else None,
+                verification_status=f.verification_status if f else None,
+                is_inferred=f.is_inferred if f else None,
+                member_id=f.member_id if f else None,
+                field_name=f.field_name if f else None,
+            )
+            matching_count = int(
+                (await db.scalar(select(func.count(ExtractedRecord.id)).where(*clauses))) or 0
+            )
+            if matching_count == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No extraction records in this project match the active filters.",
+                )
+            if matching_count > max_records:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Filter selection matches {matching_count} records, exceeding the "
+                        f"maximum bulk operation limit of {max_records}."
+                    ),
+                )
+            target_ids = list(
+                (
+                    await db.scalars(
+                        select(ExtractedRecord.id)
+                        .where(*clauses)
+                        .order_by(ExtractedRecord.created_at.desc(), ExtractedRecord.id.desc())
+                    )
+                ).all()
+            )
+            requested_count = len(target_ids)
+            unique_ids = target_ids
+        else:
+            requested_count = len(payload.record_ids)
+            if requested_count == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="At least 1 record_id is required when selection_scope='selected_ids'.",
+                )
+            if requested_count > max_records:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Bulk request supplied {requested_count} record IDs, exceeding the "
+                        f"maximum bulk operation limit of {max_records}."
+                    ),
+                )
+            unique_ids = list(dict.fromkeys(payload.record_ids))
+
+        values_to_set: dict[str, object] = {"verification_status": payload.verification_status}
+        if payload.notes is not None:
+            values_to_set["notes"] = payload.notes
+
+        updated_count = 0
+        chunk_count = 0
+        try:
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[start : start + chunk_size]
+                chunk_count += 1
+                res = await db.execute(
+                    update(ExtractedRecord)
+                    .where(
+                        ExtractedRecord.project_id == project_id,
+                        ExtractedRecord.owner_id == owner_id,
+                        ExtractedRecord.id.in_(chunk),
+                    )
+                    .values(**values_to_set)
+                )
+                updated_count += int(res.rowcount or 0)
+
+            unique_requested_count = len(unique_ids)
+            not_found_count = max(0, unique_requested_count - updated_count)
+            await record_audit_log(
+                db,
+                user_id=owner_id,
+                project_id=project_id,
+                action="EXTRACTION_BULK_REVIEWED",
+                resource_type="extracted_record",
+                details=(
+                    f"Bulk review (scope={payload.selection_scope}, chunks={chunk_count}): "
+                    f"requested={requested_count}, unique={unique_requested_count}, "
+                    f"updated={updated_count}, not_found={not_found_count}, "
+                    f"verification_status={payload.verification_status}"
+                ),
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+        return {
+            "requested_count": requested_count,
+            "unique_requested_count": len(unique_ids),
+            "updated_count": updated_count,
+            "not_found_count": max(0, len(unique_ids) - updated_count),
+            "verification_status": payload.verification_status,
+            "selection_scope": payload.selection_scope,
+            "success": updated_count > 0 and updated_count == len(unique_ids),
+        }

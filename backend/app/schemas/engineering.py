@@ -22,12 +22,32 @@ class ExtractedRecordUpdate(BaseModel):
     notes: Optional[str] = None
 
 
+class ExtractionFilterParams(BaseModel):
+    search: Optional[str] = Field(default=None, max_length=256)
+    verification_status: Optional[str] = Field(default=None, max_length=32)
+    is_inferred: Optional[bool] = None
+    member_id: Optional[str] = Field(default=None, max_length=64)
+    field_name: Optional[str] = Field(default=None, max_length=128)
+
+
 class BulkExtractionStatusUpdate(BaseModel):
-    record_ids: list[str] = Field(min_length=1, max_length=5000)
+    selection_scope: Literal["selected_ids", "all_matching"] = "selected_ids"
+    record_ids: list[str] = Field(default_factory=list)
+    filters: Optional[ExtractionFilterParams] = None
     verification_status: Literal[
         "unverified", "verified", "conflicting", "rejected", "user_provided"
     ]
     notes: Optional[str] = None
+
+
+class BulkExtractionStatusResponse(BaseModel):
+    requested_count: int
+    unique_requested_count: int
+    updated_count: int
+    not_found_count: int
+    verification_status: str
+    selection_scope: str
+    success: bool
 
 
 class ExtractedRecordRead(BaseModel):

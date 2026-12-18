@@ -1,14 +1,17 @@
 import { apiRequest, downloadWithAuth } from "@/lib/apiClient";
 import type {
   BBSRow,
+  BulkExtractionResponse,
   DashboardSummary,
   DocumentCategory,
   DocumentItem,
   DxfPreviewPayload,
   ExtractedRecord,
+  ExtractionFilterParams,
   GeneratedDrawing,
   MemberEligibilityResponse,
   MemberRegistryEntry,
+  PaginatedResponse,
   ProcessingJob,
   Project,
   ReviewRecord,
@@ -58,8 +61,29 @@ export const projectService = {
 };
 
 export const documentService = {
-  listByProject: (projectId: string) =>
-    apiRequest<DocumentItem[]>(`/projects/${projectId}/documents`),
+  listByProject: (
+    projectId: string,
+    params?: {
+      page?: number;
+      page_size?: number;
+      search?: string;
+      category?: string;
+      processing_status?: string;
+    }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.page_size) qs.set("page_size", String(params.page_size));
+    if (params?.search) qs.set("search", params.search);
+    if (params?.category && params.category !== "all") qs.set("category", params.category);
+    if (params?.processing_status && params.processing_status !== "all") {
+      qs.set("processing_status", params.processing_status);
+    }
+    const queryStr = qs.toString();
+    return apiRequest<PaginatedResponse<DocumentItem>>(
+      `/projects/${projectId}/documents${queryStr ? `?${queryStr}` : ""}`
+    );
+  },
 
   upload: (projectId: string, files: File[], category?: DocumentCategory | "") => {
     const formData = new FormData();
@@ -93,8 +117,23 @@ export const documentService = {
   getExtraction: (documentId: string) =>
     apiRequest<ExtractedRecord[]>(`/documents/${documentId}/extraction`),
 
-  listProjectExtractions: (projectId: string) =>
-    apiRequest<ExtractedRecord[]>(`/projects/${projectId}/extractions`),
+  listProjectExtractions: (
+    projectId: string,
+    params?: ExtractionFilterParams & { page?: number; page_size?: number }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.page_size) qs.set("page_size", String(params.page_size));
+    if (params?.search) qs.set("search", params.search);
+    if (params?.verification_status) qs.set("verification_status", params.verification_status);
+    if (params?.is_inferred !== undefined) qs.set("is_inferred", String(params.is_inferred));
+    if (params?.member_id) qs.set("member_id", params.member_id);
+    if (params?.field_name) qs.set("field_name", params.field_name);
+    const queryStr = qs.toString();
+    return apiRequest<PaginatedResponse<ExtractedRecord>>(
+      `/projects/${projectId}/extractions${queryStr ? `?${queryStr}` : ""}`
+    );
+  },
 
   createManualExtraction: (
     projectId: string,
@@ -129,12 +168,14 @@ export const documentService = {
   bulkUpdateExtraction: (
     projectId: string,
     payload: {
-      record_ids: string[];
+      selection_scope?: "selected_ids" | "all_matching";
+      record_ids?: string[];
+      filters?: ExtractionFilterParams;
       verification_status: string;
       notes?: string;
     }
   ) =>
-    apiRequest<{ updated_count: number; verification_status: string }>(
+    apiRequest<BulkExtractionResponse>(
       `/projects/${projectId}/extractions/bulk`,
       {
         method: "PATCH",
@@ -262,8 +303,31 @@ export const cadService = {
   downloadDxf: (generationId: string, filename: string) =>
     downloadWithAuth(`/generation/${generationId}/download`, filename),
 
-  listBbs: (projectId: string) =>
-    apiRequest<BBSRow[]>(`/projects/${projectId}/bbs`),
+  listBbs: (
+    projectId: string,
+    params?: {
+      page?: number;
+      page_size?: number;
+      search?: string;
+      member_id?: string;
+      approval_status?: string;
+      sort_by?: "bar_mark" | "total_weight_kg";
+      sort_dir?: "asc" | "desc";
+    }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.page_size) qs.set("page_size", String(params.page_size));
+    if (params?.search) qs.set("search", params.search);
+    if (params?.member_id) qs.set("member_id", params.member_id);
+    if (params?.approval_status) qs.set("approval_status", params.approval_status);
+    if (params?.sort_by) qs.set("sort_by", params.sort_by);
+    if (params?.sort_dir) qs.set("sort_dir", params.sort_dir);
+    const queryStr = qs.toString();
+    return apiRequest<PaginatedResponse<BBSRow>>(
+      `/projects/${projectId}/bbs${queryStr ? `?${queryStr}` : ""}`
+    );
+  },
 
   listReviews: (projectId: string) =>
     apiRequest<ReviewRecord[]>(`/projects/${projectId}/reviews`),

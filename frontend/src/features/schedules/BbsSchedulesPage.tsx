@@ -1,5 +1,5 @@
 import React from "react";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Table2, Download, ArrowUpDown } from "lucide-react";
 import { cadService } from "@/services/projectService";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -8,19 +8,52 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EmptyState, LoadingPanel, PageHeader } from "@/components/common/EmptyState";
+import { PaginationBar } from "@/components/common/PaginationBar";
 import { StatusBadge } from "@/components/common/StatusBadge";
 
 export function BbsSchedulesPage() {
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
   const [search, setSearch] = React.useState("");
+  const [debouncedSearch, setDebouncedSearch] = React.useState("");
   const [sortField, setSortField] = React.useState<"bar_mark" | "total_weight_kg">("bar_mark");
   const [sortAsc, setSortAsc] = React.useState(true);
+  const [page, setPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState(25);
 
-  const { data: rows = [], isLoading } = useQuery({
-    queryKey: ["bbs", activeProjectId],
-    queryFn: () => cadService.listBbs(activeProjectId!),
+  React.useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(t);
+  }, [search]);
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [activeProjectId]);
+
+  const { data: bbsPage, isLoading, isPlaceholderData } = useQuery({
+    queryKey: ["bbs", activeProjectId, page, pageSize, debouncedSearch, sortField, sortAsc],
+    queryFn: () =>
+      cadService.listBbs(activeProjectId!, {
+        page,
+        page_size: pageSize,
+        search: debouncedSearch || undefined,
+        sort_by: sortField,
+        sort_dir: sortAsc ? "asc" : "desc",
+      }),
+    placeholderData: keepPreviousData,
     enabled: Boolean(activeProjectId),
   });
+
+  const bbsPagination = bbsPage?.pagination;
+  React.useEffect(() => {
+    if (
+      !isPlaceholderData &&
+      bbsPagination &&
+      bbsPagination.total_pages > 0 &&
+      page > bbsPagination.total_pages
+    ) {
+      setPage(bbsPagination.total_pages);
+    }
+  }, [isPlaceholderData, bbsPagination, page]);
 
   if (!activeProjectId) {
     return (
@@ -32,24 +65,11 @@ export function BbsSchedulesPage() {
     );
   }
 
-  const filtered = rows
-    .filter(
-      (r) =>
-        !search ||
-        r.bar_mark.toLowerCase().includes(search.toLowerCase()) ||
-        r.member_id.toLowerCase().includes(search.toLowerCase()) ||
-        r.shape_code.toLowerCase().includes(search.toLowerCase())
-    )
-    .sort((a, b) => {
-      const valA = a[sortField];
-      const valB = b[sortField];
-      if (valA < valB) return sortAsc ? -1 : 1;
-      if (valA > valB) return sortAsc ? 1 : -1;
-      return 0;
-    });
-
-  const totalWeight = filtered.reduce((acc, r) => acc + r.total_weight_kg, 0);
-  const totalLength = filtered.reduce((acc, r) => acc + r.total_length_m, 0);
+  const rows = bbsPage?.items ?? [];
+  const pagination = bbsPage?.pagination;
+  const totalItems = pagination?.total_items ?? rows.length;
+  const totalWeight = bbsPage?.summary?.total_weight_kg ?? rows.reduce((acc, r) => acc + r.total_weight_kg, 0);
+  const totalLength = bbsPage?.summary?.total_length_m ?? rows.reduce((acc, r) => acc + r.total_length_m, 0);
 
   const exportCsv = () => {
     const header = [
@@ -65,7 +85,7 @@ export function BbsSchedulesPage() {
     ];
     const csvRows = [
       header.join(","),
-      ...filtered.map((r) =>
+      ...rows.map((r) =>
         [
           r.member_id,
           r.bar_mark,
@@ -83,7 +103,7 @@ export function BbsSchedulesPage() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `bbs_schedule_${activeProjectId.slice(0, 8)}.csv`;
+    link.download = `bbs_schedule_${activeProjectId.slice(0, 8)}_page${page}.csv`;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -94,9 +114,9 @@ export function BbsSchedulesPage() {
         title="Bar Bending Schedule (BBS)"
         description="Calculated deterministically from validated reinforcement dimensions and engineering rules. Never invented by AI."
         actions={
-          <Button size="sm" variant="outline" onClick={exportCsv} disabled={filtered.length === 0}>
+          <Button size="sm" variant="outline" onClick={exportCsv} disabled={rows.length === 0}>
             <Download className="h-4 w-4" />
-            Export CSV
+            Export Page CSV
           </Button>
         }
       />
@@ -106,7 +126,7 @@ export function BbsSchedulesPage() {
           <CardHeader className="pb-2">
             <CardTitle className="text-xs text-muted-foreground">Schedule Line Items</CardTitle>
           </CardHeader>
-          <CardContent className="text-2xl font-bold font-mono">{filtered.length}</CardContent>
+          <CardContent className="text-2xl font-bold font-mono">{totalItems.toLocaleString()}</CardContent>
         </Card>
         <Card>
           <CardHeader className="pb-2">
@@ -131,20 +151,23 @@ export function BbsSchedulesPage() {
           <div>
             <CardTitle>Reinforcement Schedule</CardTitle>
             <CardDescription>
-              Filter by bar mark, member ID, or shape code.
+              Server-side search & sorting by bar mark, member ID, or shape code.
             </CardDescription>
           </div>
           <Input
             placeholder="Search bar mark, member, shape..."
             className="w-64"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
           />
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-3">
           {isLoading ? (
             <LoadingPanel label="Loading Bar Bending Schedule..." />
-          ) : filtered.length === 0 ? (
+          ) : rows.length === 0 ? (
             <p className="py-8 text-center text-xs text-muted-foreground">
               No BBS entries generated yet. Validate inputs and run CAD generation first.
             </p>
@@ -160,6 +183,7 @@ export function BbsSchedulesPage() {
                       onClick={() => {
                         setSortField("bar_mark");
                         setSortAsc((prev) => !prev);
+                        setPage(1);
                       }}
                     >
                       Bar Mark <ArrowUpDown className="h-3 w-3" />
@@ -178,6 +202,7 @@ export function BbsSchedulesPage() {
                       onClick={() => {
                         setSortField("total_weight_kg");
                         setSortAsc((prev) => !prev);
+                        setPage(1);
                       }}
                     >
                       Weight (kg) <ArrowUpDown className="h-3 w-3" />
@@ -187,7 +212,7 @@ export function BbsSchedulesPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filtered.map((row) => (
+                {rows.map((row) => (
                   <TableRow key={row.id}>
                     <TableCell className="font-mono text-xs font-semibold">
                       {row.member_id}
@@ -216,6 +241,16 @@ export function BbsSchedulesPage() {
               </TableBody>
             </Table>
           )}
+          <PaginationBar
+            pagination={pagination}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={(next) => {
+              setPageSize(next);
+              setPage(1);
+            }}
+            itemLabel="BBS items"
+          />
         </CardContent>
       </Card>
     </div>

@@ -8,7 +8,12 @@ from app.db.base import Base, TimestampMixin, new_uuid
 
 class ExtractedRecord(Base, TimestampMixin):
     __tablename__ = "extracted_records"
-    __table_args__ = (Index("ix_extracted_project_owner", "project_id", "owner_id"),)
+    __table_args__ = (
+        Index("ix_extracted_project_owner", "project_id", "owner_id"),
+        Index("ix_extracted_project_owner_created_id", "project_id", "owner_id", "created_at", "id"),
+        Index("ix_extracted_project_status_inferred", "project_id", "owner_id", "verification_status", "is_inferred"),
+        Index("ix_extracted_project_member_field", "project_id", "owner_id", "member_id", "field_name"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     project_id: Mapped[str] = mapped_column(

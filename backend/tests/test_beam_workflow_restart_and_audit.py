@@ -151,8 +151,8 @@ async def test_durable_restart_review_actions_and_e2e_beam_dxf_generation(test_c
 
     # Confirm test matrix produced ZERO structural records and CSV mapped B1/B2 individually
     all_recs = (
-        await test_client.get(f"/api/v1/projects/{pid}/extractions", headers=headers)
-    ).json()
+        await test_client.get(f"/api/v1/projects/{pid}/extractions?page_size=100", headers=headers)
+    ).json()["items"]
     assert not any("TC-01" in (r["member_id"] or "") for r in all_recs)
     b1_width_recs = [r for r in all_recs if r["member_id"] == "B1" and r["field_name"] == "width"]
     assert len(b1_width_recs) == 1
@@ -241,8 +241,8 @@ async def test_durable_restart_review_actions_and_e2e_beam_dxf_generation(test_c
 
     # Verify all B1 records
     latest_recs = (
-        await test_client.get(f"/api/v1/projects/{pid}/extractions", headers=headers)
-    ).json()
+        await test_client.get(f"/api/v1/projects/{pid}/extractions?page_size=100", headers=headers)
+    ).json()["items"]
     b1_ids = [r["id"] for r in latest_recs if r["member_id"] == "B1"]
     await test_client.patch(
         f"/api/v1/projects/{pid}/extractions/bulk",
@@ -296,8 +296,8 @@ async def test_durable_restart_review_actions_and_e2e_beam_dxf_generation(test_c
 
     # Confirm no duplicate extraction records were created across resume
     post_recs = (
-        await test_client.get(f"/api/v1/projects/{pid}/extractions", headers=headers)
-    ).json()
+        await test_client.get(f"/api/v1/projects/{pid}/extractions?page_size=100", headers=headers)
+    ).json()["items"]
     assert len(post_recs) == count_before_restart
 
     # 7. Member-specific CAD eligibility & DXF generation for B1 (even if B2 in project is incomplete)
@@ -332,7 +332,7 @@ async def test_durable_restart_review_actions_and_e2e_beam_dxf_generation(test_c
     assert len(circles) == 7  # Exact 4 bottom + 3 top bars
     assert len(dims) == 4
 
-    bbs_rows = (await test_client.get(f"/api/v1/projects/{pid}/bbs", headers=headers)).json()
+    bbs_rows = (await test_client.get(f"/api/v1/projects/{pid}/bbs?page_size=100", headers=headers)).json()["items"]
     b1_bbs = [b for b in bbs_rows if b["member_id"] == "B1"]
     assert len(b1_bbs) == 5  # 2 longitudinal layers + 3 stirrup zones
     bot_bbs = next(b for b in b1_bbs if b["quantity"] == 4 and b["bar_diameter_mm"] == 20.0)

@@ -1,7 +1,7 @@
 import React from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { FileSearch, CheckCircle2, AlertTriangle, Cpu } from "lucide-react";
+import { FileSearch, CheckCircle2, AlertTriangle, Cpu, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
 import { documentService, workflowService } from "@/services/projectService";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -14,19 +14,69 @@ import { Badge } from "@/components/ui/badge";
 import { EmptyState, LoadingPanel, PageHeader } from "@/components/common/EmptyState";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { AiInsightsPanel } from "@/components/common/AiInsightsPanel";
+import { PaginationBar } from "@/components/common/PaginationBar";
+import type { ExtractionFilterParams } from "@/types/api";
+
+function buildFilterParams(search: string, filterMethod: string): ExtractionFilterParams {
+  const params: ExtractionFilterParams = {};
+  if (search.trim()) {
+    params.search = search.trim();
+  }
+  if (filterMethod === "inferred") {
+    params.is_inferred = true;
+  } else if (filterMethod === "facts") {
+    params.is_inferred = false;
+  } else if (filterMethod !== "all") {
+    params.verification_status = filterMethod;
+  }
+  return params;
+}
 
 export function DocumentAnalysisPage() {
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+
   const [search, setSearch] = React.useState("");
+  const [debouncedSearch, setDebouncedSearch] = React.useState("");
   const [filterMethod, setFilterMethod] = React.useState("all");
+  const [page, setPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState(25);
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
+  const [selectionScope, setSelectionScope] = React.useState<"selected_ids" | "all_matching">(
+    "selected_ids"
+  );
+  const [pendingBulkConfirm, setPendingBulkConfirm] = React.useState<{
+    targetStatus: "verified" | "conflicting";
+    scope: "selected_ids" | "all_matching";
+    count: number;
+  } | null>(null);
+
   const selectAllRef = React.useRef<HTMLInputElement | null>(null);
 
-  const { data: documents = [] } = useQuery({
-    queryKey: ["documents", activeProjectId],
-    queryFn: () => documentService.listByProject(activeProjectId!),
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  // Reset pagination & selections cleanly when project switches
+  React.useEffect(() => {
+    setPage(1);
+    setSelectedIds(new Set());
+    setSelectionScope("selected_ids");
+    setPendingBulkConfirm(null);
+  }, [activeProjectId]);
+
+  const activeFilters = React.useMemo(
+    () => buildFilterParams(debouncedSearch, filterMethod),
+    [debouncedSearch, filterMethod]
+  );
+
+  const { data: docsPage } = useQuery({
+    queryKey: ["documents", activeProjectId, "count"],
+    queryFn: () => documentService.listByProject(activeProjectId!, { page: 1, page_size: 1 }),
     enabled: Boolean(activeProjectId),
   });
 
@@ -36,17 +86,56 @@ export function DocumentAnalysisPage() {
     enabled: Boolean(activeProjectId),
   });
 
-  const { data: records = [], isLoading } = useQuery({
-    queryKey: ["extractions", activeProjectId],
-    queryFn: () => documentService.listProjectExtractions(activeProjectId!),
+  const {
+    data: extractionsPage,
+    isLoading,
+    isFetching,
+    isPlaceholderData,
+    isError,
+    error,
+  } = useQuery({
+    queryKey: [
+      "extractions",
+      activeProjectId,
+      page,
+      pageSize,
+      debouncedSearch,
+      filterMethod,
+    ],
+    queryFn: () =>
+      documentService.listProjectExtractions(activeProjectId!, {
+        page,
+        page_size: pageSize,
+        ...activeFilters,
+      }),
+    placeholderData: keepPreviousData,
     enabled: Boolean(activeProjectId),
   });
+
+  const records = extractionsPage?.items ?? [];
+  const pagination = extractionsPage?.pagination;
+  const totalMatching = pagination?.total_items ?? 0;
+  const summary = extractionsPage?.summary;
+  const totalDocumentsCount =
+    docsPage?.summary?.total_all ?? docsPage?.pagination?.total_items ?? 0;
+
+  // Clamp current page if bulk updates or filtering shrink total_pages below page
+  React.useEffect(() => {
+    if (
+      !isPlaceholderData &&
+      pagination &&
+      pagination.total_pages > 0 &&
+      page > pagination.total_pages
+    ) {
+      setPage(pagination.total_pages);
+    }
+  }, [isPlaceholderData, pagination, page]);
 
   const verifyMutation = useMutation({
     mutationFn: ({ id, status }: { id: string; status: string }) =>
       documentService.updateExtraction(id, { verification_status: status }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["extractions", activeProjectId] });
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["extractions", activeProjectId] });
       queryClient.invalidateQueries({ queryKey: ["validation", activeProjectId] });
       queryClient.invalidateQueries({ queryKey: ["cad-eligibility", activeProjectId] });
       toast.success("Extraction verification updated");
@@ -57,52 +146,58 @@ export function DocumentAnalysisPage() {
   });
 
   const bulkMutation = useMutation({
-    mutationFn: ({ ids, status }: { ids: string[]; status: string }) =>
-      documentService.bulkUpdateExtraction(activeProjectId!, {
-        record_ids: ids,
-        verification_status: status,
-      }),
-    onSuccess: (res) => {
-      queryClient.invalidateQueries({ queryKey: ["extractions", activeProjectId] });
+    mutationFn: ({
+      status,
+      scope,
+    }: {
+      status: "verified" | "conflicting";
+      scope: "selected_ids" | "all_matching";
+    }) =>
+      scope === "all_matching"
+        ? documentService.bulkUpdateExtraction(activeProjectId!, {
+            selection_scope: "all_matching",
+            filters: activeFilters,
+            verification_status: status,
+          })
+        : documentService.bulkUpdateExtraction(activeProjectId!, {
+            selection_scope: "selected_ids",
+            record_ids: Array.from(selectedIds),
+            verification_status: status,
+          }),
+    onSuccess: async (res) => {
+      await queryClient.invalidateQueries({ queryKey: ["extractions", activeProjectId] });
       queryClient.invalidateQueries({ queryKey: ["validation", activeProjectId] });
       queryClient.invalidateQueries({ queryKey: ["cad-eligibility", activeProjectId] });
       setSelectedIds(new Set());
-      toast.success(
-        `Updated ${res.updated_count} record(s) to ${res.verification_status}`
-      );
+      setSelectionScope("selected_ids");
+      setPendingBulkConfirm(null);
+      if (res.not_found_count > 0) {
+        toast.warning(
+          `Updated ${res.updated_count} of ${res.unique_requested_count} record(s) to ${res.verification_status} (${res.not_found_count} unavailable/out-of-scope).`
+        );
+      } else {
+        toast.success(
+          `Updated ${res.updated_count.toLocaleString()} record(s) to ${res.verification_status}`
+        );
+      }
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Bulk update failed");
     },
   });
 
-  const filtered = React.useMemo(
-    () =>
-      records.filter((r) => {
-        const matchesSearch =
-          !search ||
-          (r.member_id ?? "").toLowerCase().includes(search.toLowerCase()) ||
-          r.field_name.toLowerCase().includes(search.toLowerCase()) ||
-          (r.field_value ?? "").toLowerCase().includes(search.toLowerCase());
-        const matchesFilter =
-          filterMethod === "all" ||
-          (filterMethod === "inferred"
-            ? r.is_inferred
-            : filterMethod === "facts"
-              ? !r.is_inferred
-              : r.verification_status === filterMethod);
-        return matchesSearch && matchesFilter;
-      }),
-    [records, search, filterMethod]
-  );
-
   const visibleSelectedCount = React.useMemo(
-    () => filtered.filter((r) => selectedIds.has(r.id)).length,
-    [filtered, selectedIds]
+    () =>
+      selectionScope === "all_matching"
+        ? records.length
+        : records.filter((r) => selectedIds.has(r.id)).length,
+    [records, selectedIds, selectionScope]
   );
-  const allVisibleSelected = filtered.length > 0 && visibleSelectedCount === filtered.length;
+  const allVisibleSelected = records.length > 0 && visibleSelectedCount === records.length;
   const someVisibleSelected =
-    visibleSelectedCount > 0 && visibleSelectedCount < filtered.length;
+    selectionScope === "selected_ids" &&
+    visibleSelectedCount > 0 &&
+    visibleSelectedCount < records.length;
 
   React.useEffect(() => {
     if (selectAllRef.current) {
@@ -110,34 +205,77 @@ export function DocumentAnalysisPage() {
     }
   }, [someVisibleSelected]);
 
-  // Prune any selected IDs that are no longer in the project records list
-  React.useEffect(() => {
-    const validIds = new Set(records.map((r) => r.id));
-    setSelectedIds((prev) => {
-      if (prev.size === 0) return prev;
-      const next = new Set(Array.from(prev).filter((id) => validIds.has(id)));
-      return next.size === prev.size ? prev : next;
-    });
-  }, [records]);
+  const effectiveSelectedCount =
+    selectionScope === "all_matching" ? totalMatching : selectedIds.size;
 
   const toggleAllVisible = () => {
+    if (isPlaceholderData) return;
+    if (selectionScope === "all_matching") {
+      setSelectionScope("selected_ids");
+      setSelectedIds(new Set());
+      return;
+    }
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (allVisibleSelected) {
-        filtered.forEach((r) => next.delete(r.id));
+        records.forEach((r) => next.delete(r.id));
       } else {
-        filtered.forEach((r) => next.add(r.id));
+        records.forEach((r) => next.add(r.id));
       }
       return next;
     });
   };
 
   const toggleRow = (id: string) => {
+    if (isPlaceholderData) return;
+    if (selectionScope === "all_matching") {
+      setSelectionScope("selected_ids");
+      const next = new Set(records.map((r) => r.id));
+      next.delete(id);
+      setSelectedIds(next);
+      return;
+    }
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
+    });
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+    setSelectionScope("selected_ids");
+    setPendingBulkConfirm(null);
+  };
+
+  const handleSearchChange = (value: string) => {
+    setSearch(value);
+    setPage(1);
+    if (selectionScope === "all_matching") {
+      setSelectionScope("selected_ids");
+    }
+  };
+
+  const handleFilterChange = (value: string) => {
+    setFilterMethod(value);
+    setPage(1);
+    if (selectionScope === "all_matching") {
+      setSelectionScope("selected_ids");
+    }
+  };
+
+  const handlePageSizeChange = (nextSize: number) => {
+    setPageSize(nextSize);
+    setPage(1);
+  };
+
+  const openBulkConfirm = (targetStatus: "verified" | "conflicting") => {
+    if (effectiveSelectedCount === 0 || bulkMutation.isPending) return;
+    setPendingBulkConfirm({
+      targetStatus,
+      scope: selectionScope,
+      count: effectiveSelectedCount,
     });
   };
 
@@ -171,14 +309,16 @@ export function DocumentAnalysisPage() {
           <CardHeader className="pb-2">
             <CardTitle className="text-xs text-muted-foreground">Parsed Documents</CardTitle>
           </CardHeader>
-          <CardContent className="text-2xl font-bold font-mono">{documents.length}</CardContent>
+          <CardContent className="text-2xl font-bold font-mono">
+            {totalDocumentsCount.toLocaleString()}
+          </CardContent>
         </Card>
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-xs text-muted-foreground">Extracted Facts</CardTitle>
           </CardHeader>
           <CardContent className="text-2xl font-bold font-mono">
-            {records.filter((r) => !r.is_inferred).length}
+            {(summary?.direct_facts_count ?? totalMatching).toLocaleString()}
           </CardContent>
         </Card>
         <Card>
@@ -188,7 +328,12 @@ export function DocumentAnalysisPage() {
             </CardTitle>
           </CardHeader>
           <CardContent className="text-2xl font-bold font-mono text-amber-600">
-            {records.filter((r) => r.is_inferred || r.verification_status === "unverified").length}
+            {(summary?.inferred_or_unverified_count ?? 0).toLocaleString()}
+            {summary?.verified_count !== undefined && (
+              <div className="mt-1 font-sans text-xs font-normal text-muted-foreground">
+                {summary.verified_count.toLocaleString()} verified
+              </div>
+            )}
           </CardContent>
         </Card>
       </div>
@@ -196,9 +341,11 @@ export function DocumentAnalysisPage() {
       <Card>
         <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <CardTitle>Extracted Engineering Records</CardTitle>
+            <CardTitle>
+              Extracted Engineering Records ({totalMatching.toLocaleString()})
+            </CardTitle>
             <CardDescription>
-              Select rows with checkboxes for bulk Verify or Conflict flagging, or review individual values.
+              Server-side paginated provenance review. Select rows across pages or select all matching records.
             </CardDescription>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -206,51 +353,66 @@ export function DocumentAnalysisPage() {
               placeholder="Search member, field, value..."
               className="w-56"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => handleSearchChange(e.target.value)}
             />
             <Select
               aria-label="Filter records"
               className="w-44"
               value={filterMethod}
-              onChange={(e) => setFilterMethod(e.target.value)}
+              onChange={(e) => handleFilterChange(e.target.value)}
             >
               <option value="all">All records</option>
               <option value="unverified">Unverified only</option>
               <option value="verified">Verified only</option>
               <option value="conflicting">Conflicting only</option>
+              <option value="rejected">Rejected only</option>
               <option value="facts">Direct facts only</option>
               <option value="inferred">Inferred only</option>
             </Select>
           </div>
         </CardHeader>
         <CardContent className="space-y-3">
-          {filtered.length > 0 && (
+          {records.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <label className="inline-flex cursor-pointer items-center gap-2 font-medium">
                   <input
                     ref={selectAllRef}
                     type="checkbox"
                     aria-label="Select all visible records"
                     checked={allVisibleSelected}
+                    disabled={isPlaceholderData}
                     onChange={toggleAllVisible}
                     className="h-4 w-4 rounded border-input accent-primary"
                   />
                   <span>
-                    {selectedIds.size > 0
-                      ? `${selectedIds.size} selected (${visibleSelectedCount}/${filtered.length} visible)`
-                      : `Select all visible (${filtered.length})`}
+                    {selectionScope === "all_matching"
+                      ? `All ${totalMatching.toLocaleString()} matching records selected`
+                      : selectedIds.size > 0
+                        ? `${selectedIds.size.toLocaleString()} selected across pages (${visibleSelectedCount}/${records.length} on page)`
+                        : `Select page (${records.length})`}
                   </span>
                 </label>
-                {selectedIds.size > 0 && (
+                {totalMatching > records.length && selectionScope !== "all_matching" && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => setSelectionScope("all_matching")}
+                  >
+                    Select all {totalMatching.toLocaleString()} matching records
+                  </Button>
+                )}
+                {effectiveSelectedCount > 0 && (
                   <Button
                     type="button"
                     size="sm"
                     variant="ghost"
                     className="h-7 px-2 text-xs"
-                    onClick={() => setSelectedIds(new Set())}
+                    onClick={clearSelection}
                   >
-                    Clear
+                    Clear Selection
                   </Button>
                 )}
               </div>
@@ -259,39 +421,100 @@ export function DocumentAnalysisPage() {
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={selectedIds.size === 0 || bulkMutation.isPending}
-                  onClick={() =>
-                    bulkMutation.mutate({
-                      ids: Array.from(selectedIds),
-                      status: "verified",
-                    })
-                  }
+                  disabled={effectiveSelectedCount === 0 || bulkMutation.isPending}
+                  onClick={() => openBulkConfirm("verified")}
                 >
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                  Verify Selected ({selectedIds.size})
+                  Verify Selected ({effectiveSelectedCount.toLocaleString()})
                 </Button>
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={selectedIds.size === 0 || bulkMutation.isPending}
-                  onClick={() =>
-                    bulkMutation.mutate({
-                      ids: Array.from(selectedIds),
-                      status: "conflicting",
-                    })
-                  }
+                  disabled={effectiveSelectedCount === 0 || bulkMutation.isPending}
+                  onClick={() => openBulkConfirm("conflicting")}
                 >
                   <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
-                  Flag Conflict Selected ({selectedIds.size})
+                  Flag Conflict Selected ({effectiveSelectedCount.toLocaleString()})
                 </Button>
               </div>
             </div>
           )}
 
+          {pendingBulkConfirm && (
+            <div
+              role="dialog"
+              aria-label="Confirm bulk extraction update"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-300 bg-amber-50/80 p-3 text-xs dark:border-amber-800 dark:bg-amber-950/40"
+            >
+              <div className="flex items-start gap-2">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <div>
+                  <div className="font-semibold text-foreground">
+                    Confirm Bulk Status Update
+                  </div>
+                  <p className="text-muted-foreground">
+                    Update <strong>{pendingBulkConfirm.count.toLocaleString()}</strong> record(s) (
+                    {pendingBulkConfirm.scope === "all_matching"
+                      ? "all matching records for active filter"
+                      : "explicitly selected records only"}
+                    ) to verification status <strong>{pendingBulkConfirm.targetStatus}</strong>?
+                  </p>
+                  {records.length > 0 &&
+                    selectionScope === "selected_ids" &&
+                    visibleSelectedCount > 0 &&
+                    records
+                      .filter((r) => selectedIds.has(r.id))
+                      .every((r) => r.verification_status === pendingBulkConfirm.targetStatus) && (
+                      <p className="mt-1 text-amber-700 dark:text-amber-300">
+                        Note: All selected visible records already have status{" "}
+                        <strong>{pendingBulkConfirm.targetStatus}</strong>. Switch filter to{" "}
+                        &ldquo;Unverified only&rdquo; or go to the next page to review remaining records.
+                      </p>
+                    )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={bulkMutation.isPending}
+                  onClick={() => setPendingBulkConfirm(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={bulkMutation.isPending}
+                  onClick={() =>
+                    bulkMutation.mutate({
+                      status: pendingBulkConfirm.targetStatus,
+                      scope: pendingBulkConfirm.scope,
+                    })
+                  }
+                >
+                  {bulkMutation.isPending ? "Updating..." : "Confirm Bulk Update"}
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {isFetching && !isLoading && (
+            <div className="text-xs text-muted-foreground">Refreshing page data...</div>
+          )}
+
+          {isError && (
+            <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+              Failed to load extraction records:{" "}
+              {error instanceof Error ? error.message : "Unknown error"}
+            </div>
+          )}
+
           {isLoading ? (
             <LoadingPanel label="Loading extracted records..." />
-          ) : filtered.length === 0 ? (
+          ) : records.length === 0 ? (
             <p className="py-8 text-center text-xs text-muted-foreground">
               No extraction records match the current filter. Run AI Processing or upload documents first.
             </p>
@@ -304,6 +527,7 @@ export function DocumentAnalysisPage() {
                       type="checkbox"
                       aria-label="Toggle all visible rows"
                       checked={allVisibleSelected}
+                      disabled={isPlaceholderData}
                       onChange={toggleAllVisible}
                       className="h-4 w-4 rounded border-input accent-primary"
                     />
@@ -318,8 +542,9 @@ export function DocumentAnalysisPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filtered.map((rec) => {
-                  const isChecked = selectedIds.has(rec.id);
+                {records.map((rec) => {
+                  const isChecked =
+                    selectionScope === "all_matching" || selectedIds.has(rec.id);
                   return (
                     <TableRow key={rec.id} className={isChecked ? "bg-primary/5" : undefined}>
                       <TableCell>
@@ -327,6 +552,7 @@ export function DocumentAnalysisPage() {
                           type="checkbox"
                           aria-label={`Select ${rec.member_id ?? "PROJECT"} ${rec.field_name}`}
                           checked={isChecked}
+                          disabled={isPlaceholderData}
                           onChange={() => toggleRow(rec.id)}
                           className="h-4 w-4 rounded border-input accent-primary"
                         />
@@ -400,6 +626,14 @@ export function DocumentAnalysisPage() {
               </TableBody>
             </Table>
           )}
+
+          <PaginationBar
+            pagination={pagination}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={handlePageSizeChange}
+            itemLabel="extraction records"
+          />
         </CardContent>
       </Card>
     </div>

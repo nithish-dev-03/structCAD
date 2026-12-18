@@ -1,0 +1,377 @@
+import React from "react";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { DocumentAnalysisPage } from "@/features/extraction/DocumentAnalysisPage";
+import { DocumentUploadPage } from "@/features/documents/DocumentUploadPage";
+import { useAuthStore } from "@/stores/authStore";
+import { useWorkspaceStore } from "@/stores/workspaceStore";
+import * as apiClient from "@/lib/apiClient";
+
+function renderPage(ui: React.ReactElement) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>{ui}</MemoryRouter>
+    </QueryClientProvider>
+  );
+}
+
+function makeRecord(id: string, memberId: string, field = "width") {
+  return {
+    id,
+    project_id: "proj-1",
+    document_id: "doc-1",
+    member_id: memberId,
+    member_type: "isolated_footing",
+    field_name: field,
+    field_value: "1800",
+    unit: "mm",
+    source_reference: "schedule.xlsx!row=1",
+    original_text: "1800",
+    extraction_method: "deterministic_parser" as const,
+    confidence: 1.0,
+    verification_status: "unverified" as const,
+    is_inferred: false,
+    notes: null,
+    created_at: "2026-12-18T12:00:00Z",
+  };
+}
+
+describe("Server-Side Pagination & Cross-Page Bulk Selection", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    useAuthStore.setState({
+      user: {
+        id: "u-1",
+        email: "pe@firm.com",
+        full_name: "Lead PE",
+        role: "lead_engineer",
+        is_active: true,
+        created_at: "2026-12-18T00:00:00Z",
+      },
+      accessToken: "jwt",
+      refreshToken: "ref",
+    });
+    useWorkspaceStore.setState({ activeProjectId: "proj-1" });
+  });
+
+  it("navigates server-side pages, changes page size, debounces search, and filters", async () => {
+    const apiSpy = vi
+      .spyOn(apiClient, "apiRequest")
+      .mockImplementation(async (path: string) => {
+        if (path.includes("/documents")) {
+          return {
+            items: [],
+            pagination: { page: 1, page_size: 1, total_items: 4, total_pages: 4, has_next: true, has_previous: false },
+            summary: { total_all: 4 },
+          };
+        }
+        if (path.includes("/jobs")) return [];
+        if (path.includes("/extractions")) {
+          const url = new URL(`http://test${path}`);
+          const page = Number(url.searchParams.get("page") || 1);
+          const pageSize = Number(url.searchParams.get("page_size") || 25);
+          const search = url.searchParams.get("search") || "";
+          if (search === "F2") {
+            return {
+              items: [makeRecord("rec-f2", "F2-A2")],
+              pagination: { page: 1, page_size: pageSize, total_items: 1, total_pages: 1, has_next: false, has_previous: false },
+              summary: { total_all: 60, direct_facts_count: 60, inferred_or_unverified_count: 60 },
+            };
+          }
+          if (page === 2) {
+            return {
+              items: [makeRecord("rec-p2-1", "F1-D1"), makeRecord("rec-p2-2", "F1-D4")],
+              pagination: { page: 2, page_size: pageSize, total_items: 60, total_pages: 3, has_next: true, has_previous: true },
+              summary: { total_all: 60, direct_facts_count: 60, inferred_or_unverified_count: 60 },
+            };
+          }
+          return {
+            items: [makeRecord("rec-p1-1", "F1-A1"), makeRecord("rec-p1-2", "F1-A4")],
+            pagination: { page: 1, page_size: pageSize, total_items: 60, total_pages: 3, has_next: true, has_previous: false },
+            summary: { total_all: 60, direct_facts_count: 60, inferred_or_unverified_count: 60 },
+          };
+        }
+        return [];
+      });
+
+    renderPage(<DocumentAnalysisPage />);
+
+    // Initial load renders page 1 of 3 (60 total records)
+    expect(await screen.findByText("F1-A1")).toBeInTheDocument();
+    expect(screen.getByText(/Page 1 of 3/i)).toBeInTheDocument();
+
+    // Select a row on Page 1, navigate to Page 2, select another row -> cross-page count = 2
+    await userEvent.click(screen.getByLabelText(/select f1-a1 width/i));
+    await userEvent.click(screen.getByRole("button", { name: /^next$/i }));
+    expect(await screen.findByText("F1-D1")).toBeInTheDocument();
+    await userEvent.click(screen.getByLabelText(/select f1-d1 width/i));
+    expect(screen.getByText(/2 selected across pages \(1\/2 on page\)/i)).toBeInTheDocument();
+
+    // Change page size -> requests page=1 & page_size=500
+    await userEvent.selectOptions(screen.getByLabelText(/page size for extraction records/i), "500");
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(expect.stringContaining("page_size=500"));
+    });
+
+    // Search + Filter -> debounced search triggers server query & filter resets page to 1
+    await userEvent.type(screen.getByPlaceholderText(/search member, field, value/i), "F2");
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(expect.stringContaining("search=F2"));
+    });
+    expect(await screen.findByText("F2-A2")).toBeInTheDocument();
+
+    await userEvent.selectOptions(screen.getByLabelText(/filter records/i), "unverified");
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(expect.stringContaining("verification_status=unverified"));
+    });
+  });
+
+  it("supports selecting all matching records, cancelling or confirming bulk update, and API errors", async () => {
+    let failBulk = false;
+    const apiSpy = vi
+      .spyOn(apiClient, "apiRequest")
+      .mockImplementation(async (path: string, opts?: RequestInit) => {
+        if (path.includes("/documents")) {
+          return {
+            items: [],
+            pagination: { page: 1, page_size: 1, total_items: 1, total_pages: 1, has_next: false, has_previous: false },
+            summary: { total_all: 1 },
+          };
+        }
+        if (path.includes("/jobs")) return [];
+        if (path.includes("/extractions/bulk") && opts?.method === "PATCH") {
+          if (failBulk) throw new Error("Maximum bulk limit exceeded");
+          return {
+            requested_count: 17682,
+            unique_requested_count: 17682,
+            updated_count: 17682,
+            not_found_count: 0,
+            verification_status: "verified",
+            selection_scope: "all_matching",
+            success: true,
+          };
+        }
+        if (path.includes("/extractions")) {
+          return {
+            items: [makeRecord("r-1", "F1-A1")],
+            pagination: { page: 1, page_size: 25, total_items: 17682, total_pages: 708, has_next: true, has_previous: false },
+            summary: { total_all: 17682, direct_facts_count: 17682, inferred_or_unverified_count: 17682 },
+          };
+        }
+        return [];
+      });
+
+    renderPage(<DocumentAnalysisPage />);
+    expect(await screen.findByText("F1-A1")).toBeInTheDocument();
+
+    // Explicit "Select all 17,682 matching records" button
+    const allMatchBtn = screen.getByRole("button", { name: /select all 17,682 matching records/i });
+    await userEvent.click(allMatchBtn);
+    expect(screen.getByText(/all 17,682 matching records selected/i)).toBeInTheDocument();
+
+    // Open confirm dialog then Cancel
+    await userEvent.click(screen.getByRole("button", { name: /verify selected \(17,682\)/i }));
+    expect(screen.getByRole("dialog", { name: /confirm bulk extraction update/i })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
+    expect(screen.queryByRole("dialog", { name: /confirm bulk extraction update/i })).not.toBeInTheDocument();
+
+    // API failure path keeps state & handles rejection
+    failBulk = true;
+    await userEvent.click(screen.getByRole("button", { name: /verify selected \(17,682\)/i }));
+    await userEvent.click(screen.getByRole("button", { name: /confirm bulk update/i }));
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(
+        "/projects/proj-1/extractions/bulk",
+        expect.objectContaining({ method: "PATCH" })
+      );
+    });
+
+    // Success path clears selection and uses filter-based all_matching payload
+    failBulk = false;
+    await userEvent.click(screen.getByRole("button", { name: /confirm bulk update/i }));
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(
+        "/projects/proj-1/extractions/bulk",
+        expect.objectContaining({
+          method: "PATCH",
+          body: JSON.stringify({
+            selection_scope: "all_matching",
+            filters: {},
+            verification_status: "verified",
+          }),
+        })
+      );
+    });
+
+    // Clear selection action works cleanly
+    await userEvent.click(await screen.findByRole("button", { name: /select all 17,682 matching records/i }));
+    await userEvent.click(screen.getByRole("button", { name: /clear selection/i }));
+    expect(screen.getByText(/select page \(1\)/i)).toBeInTheDocument();
+  });
+
+  it("handles DocumentUploadPage loading, empty state, and server-side document filters", async () => {
+    const apiSpy = vi
+      .spyOn(apiClient, "apiRequest")
+      .mockImplementation(async (path: string) => {
+        if (path.includes("processing_status=attention")) {
+          return {
+            items: [],
+            pagination: { page: 1, page_size: 25, total_items: 0, total_pages: 0, has_next: false, has_previous: false },
+            summary: { total_all: 2, parsed_count: 2, attention_count: 0, failed_count: 0 },
+          };
+        }
+        return {
+          items: [
+            {
+              id: "d-1",
+              project_id: "proj-1",
+              filename: "footing_schedule.xlsx",
+              file_extension: ".xlsx",
+              mime_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              file_size_bytes: 1024,
+              category: "reinforcement_schedule",
+              processing_status: "parsed",
+              parser_used: "openpyxl",
+              support_level: "full",
+              error_message: null,
+              metadata_json: {},
+              created_at: "2026-12-18T12:00:00Z",
+              updated_at: "2026-12-18T12:00:00Z",
+            },
+          ],
+          pagination: { page: 1, page_size: 25, total_items: 2, total_pages: 1, has_next: false, has_previous: false },
+          summary: { total_all: 2, parsed_count: 2, attention_count: 0, failed_count: 0 },
+        };
+      });
+
+    renderPage(<DocumentUploadPage />);
+    expect(await screen.findByText("footing_schedule.xlsx")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /needs attention \(0\)/i }));
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(expect.stringContaining("processing_status=attention"));
+    });
+    expect(await screen.findByText(/no documents match the current filter/i)).toBeInTheDocument();
+  });
+
+  it("refetches updated verified statuses after selected_ids bulk verify and clamps shrinking unverified pages", async () => {
+    const verifiedIds = new Set<string>();
+    const p1Recs = [makeRecord("u-1", "F1-A1"), makeRecord("u-2", "F1-A4")];
+    const p2Recs = [makeRecord("u-3", "F1-D1")];
+
+    const apiSpy = vi
+      .spyOn(apiClient, "apiRequest")
+      .mockImplementation(async (path: string, opts?: RequestInit) => {
+        if (path.includes("/documents")) {
+          return {
+            items: [],
+            pagination: { page: 1, page_size: 1, total_items: 1, total_pages: 1, has_next: false, has_previous: false },
+            summary: { total_all: 1 },
+          };
+        }
+        if (path.includes("/jobs")) return [];
+        if (path.includes("/extractions/bulk") && opts?.method === "PATCH") {
+          const payload = JSON.parse(String(opts.body));
+          for (const id of payload.record_ids ?? []) {
+            verifiedIds.add(id);
+          }
+          return {
+            requested_count: payload.record_ids.length,
+            unique_requested_count: payload.record_ids.length,
+            updated_count: payload.record_ids.length,
+            not_found_count: 0,
+            verification_status: "verified",
+            selection_scope: "selected_ids",
+            success: true,
+          };
+        }
+        if (path.includes("/extractions")) {
+          const url = new URL(`http://test${path}`);
+          const page = Number(url.searchParams.get("page") || 1);
+          const pageSize = Number(url.searchParams.get("page_size") || 25);
+          const status = url.searchParams.get("verification_status");
+          if (status === "unverified") {
+            const remaining = [...p1Recs, ...p2Recs].filter((r) => !verifiedIds.has(r.id));
+            const pageItems = page === 2 ? remaining.slice(2, 3) : remaining.slice(0, 2);
+            const totalPages = Math.max(1, Math.ceil(remaining.length / 2));
+            return {
+              items: pageItems,
+              pagination: {
+                page,
+                page_size: pageSize,
+                total_items: remaining.length,
+                total_pages: totalPages,
+                has_next: page < totalPages,
+                has_previous: page > 1,
+              },
+              summary: {
+                total_all: 3,
+                direct_facts_count: 3,
+                inferred_or_unverified_count: remaining.length,
+                verified_count: verifiedIds.size,
+                unverified_count: remaining.length,
+              },
+            };
+          }
+          const items = p1Recs.map((r) => ({
+            ...r,
+            verification_status: verifiedIds.has(r.id) ? ("verified" as const) : ("unverified" as const),
+          }));
+          return {
+            items,
+            pagination: {
+              page: 1,
+              page_size: pageSize,
+              total_items: 2,
+              total_pages: 1,
+              has_next: false,
+              has_previous: false,
+            },
+            summary: {
+              total_all: 2,
+              direct_facts_count: 2,
+              inferred_or_unverified_count: 2 - verifiedIds.size,
+              verified_count: verifiedIds.size,
+              unverified_count: 2 - verifiedIds.size,
+            },
+          };
+        }
+        return [];
+      });
+
+    renderPage(<DocumentAnalysisPage />);
+    expect(await screen.findByText("F1-A1")).toBeInTheDocument();
+
+    // Verify all visible rows in "all" mode -> status updates from Unverified to Verified after awaited refetch
+    await userEvent.click(screen.getByLabelText(/select all visible records/i));
+    await userEvent.click(screen.getByRole("button", { name: /verify selected \(2\)/i }));
+    await userEvent.click(screen.getByRole("button", { name: /confirm bulk update/i }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/^Verified$/i).length).toBeGreaterThanOrEqual(2);
+    });
+    expect(screen.getByText(/2 verified/i)).toBeInTheDocument();
+
+    // Switch to "unverified" filter on page 2, verify page 2 item -> clamps page from 2 back to 1
+    verifiedIds.clear();
+    await userEvent.selectOptions(screen.getByLabelText(/filter records/i), "unverified");
+    expect(await screen.findByText("F1-A1")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^next$/i }));
+    expect(await screen.findByText("F1-D1")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByLabelText(/select all visible records/i));
+    await userEvent.click(screen.getByRole("button", { name: /verify selected \(1\)/i }));
+    await userEvent.click(screen.getByRole("button", { name: /confirm bulk update/i }));
+
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(expect.stringContaining("page=1"));
+      expect(screen.getByText("F1-A1")).toBeInTheDocument();
+    });
+  });
+});

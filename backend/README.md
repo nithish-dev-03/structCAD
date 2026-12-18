@@ -49,6 +49,64 @@ Interactive OpenAPI docs:
 .venv/bin/pytest -v
 ```
 
+## Pagination & Bulk Extraction API
+
+### Server-Side Paginated Endpoints
+The following endpoints return a unified `PaginatedResponse` envelope (`max page_size = 500`, default `page_size = 25`, deterministic ordering):
+- `GET /api/v1/projects/{project_id}/extractions`: supports `page`, `page_size`, `search`, `verification_status`, `is_inferred`, `member_id`, `field_name`.
+- `GET /api/v1/projects/{project_id}/documents`: supports `page`, `page_size`, `search`, `category`, `processing_status` (including `"attention"`).
+- `GET /api/v1/projects/{project_id}/bbs`: supports `page`, `page_size`, `search`, `member_id`, `approval_status`, `sort_by` (`bar_mark` | `total_weight_kg`), `sort_dir` (`asc` | `desc`).
+
+Example response:
+```json
+{
+  "items": [],
+  "pagination": {
+    "page": 1,
+    "page_size": 25,
+    "total_items": 17682,
+    "total_pages": 708,
+    "has_next": true,
+    "has_previous": false
+  },
+  "summary": {
+    "total_all": 17682,
+    "direct_facts_count": 17682,
+    "inferred_or_unverified_count": 1200
+  }
+}
+```
+
+### Chunked Bulk Extraction Updates (`PATCH /api/v1/projects/{project_id}/extractions/bulk`)
+- **Configured Limits:** `BULK_EXTRACTION_MAX_RECORDS = 50000`, `BULK_EXTRACTION_CHUNK_SIZE = 500` IDs per database `UPDATE` batch inside a single atomic transaction (rolls back completely if any chunk fails).
+- **Selection Scopes:**
+  - `"selected_ids"`: deduplicates `record_ids`, scopes strictly by `(project_id, owner_id)`, updates in chunks, and returns accurate `updated_count` and `not_found_count`.
+  - `"all_matching"`: evaluates `filters` safely on the backend inside `(project_id, owner_id)` scope so selecting thousands of matching records across pages never transfers giant ID arrays from the browser.
+- **Audit Logging:** Writes one concise summary `EXTRACTION_BULK_REVIEWED` audit entry per bulk operation.
+
+Example request (`all_matching`):
+```json
+{
+  "selection_scope": "all_matching",
+  "filters": { "verification_status": "unverified", "member_id": "F1-A1" },
+  "verification_status": "verified",
+  "notes": "Verified against footing schedule"
+}
+```
+
+Example response:
+```json
+{
+  "requested_count": 17682,
+  "unique_requested_count": 17682,
+  "updated_count": 17682,
+  "not_found_count": 0,
+  "verification_status": "verified",
+  "selection_scope": "all_matching",
+  "success": true
+}
+```
+
 ## Troubleshooting
 
 - **PostgreSQL `vector` extension error**: Ensure the `pgvector` OS package for PostgreSQL 16 (`postgresql-16-pgvector`) is installed and your DB user has `CREATE EXTENSION` privileges.

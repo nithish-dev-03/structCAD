@@ -1,5 +1,5 @@
 import React from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -25,6 +25,7 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EmptyState, LoadingPanel, PageHeader } from "@/components/common/EmptyState";
+import { PaginationBar } from "@/components/common/PaginationBar";
 import { StatusBadge } from "@/components/common/StatusBadge";
 import { formatBytes, formatDateTime } from "@/lib/utils";
 import type { DocumentCategory, DocumentItem } from "@/types/api";
@@ -188,7 +189,11 @@ export function DocumentUploadPage() {
   const [uploadCategory, setUploadCategory] = React.useState<DocumentCategory | "">("");
   const [showTaskGuide, setShowTaskGuide] = React.useState(true);
   const [searchTerm, setSearchTerm] = React.useState("");
+  const [debouncedSearch, setDebouncedSearch] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<"all" | "parsed" | "attention">("all");
+  const [categoryFilter, setCategoryFilter] = React.useState<string>("all");
+  const [page, setPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState(25);
   const [uploadProgress, setUploadProgress] = React.useState<{
     active: boolean;
     completed: number;
@@ -196,11 +201,51 @@ export function DocumentUploadPage() {
     currentName: string;
   }>({ active: false, completed: 0, total: 0, currentName: "" });
 
-  const { data: documents = [], isLoading } = useQuery({
-    queryKey: ["documents", activeProjectId],
-    queryFn: () => documentService.listByProject(activeProjectId!),
+  React.useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(searchTerm), 250);
+    return () => window.clearTimeout(t);
+  }, [searchTerm]);
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [activeProjectId]);
+
+  const { data: documentsPage, isLoading, isPlaceholderData } = useQuery({
+    queryKey: [
+      "documents",
+      activeProjectId,
+      page,
+      pageSize,
+      debouncedSearch,
+      categoryFilter,
+      statusFilter,
+    ],
+    queryFn: () =>
+      documentService.listByProject(activeProjectId!, {
+        page,
+        page_size: pageSize,
+        search: debouncedSearch || undefined,
+        category: categoryFilter !== "all" ? categoryFilter : undefined,
+        processing_status: statusFilter !== "all" ? statusFilter : undefined,
+      }),
+    placeholderData: keepPreviousData,
     enabled: Boolean(activeProjectId),
   });
+
+  const documents = documentsPage?.items ?? [];
+  const pagination = documentsPage?.pagination;
+  const summary = documentsPage?.summary;
+
+  React.useEffect(() => {
+    if (
+      !isPlaceholderData &&
+      pagination &&
+      pagination.total_pages > 0 &&
+      page > pagination.total_pages
+    ) {
+      setPage(pagination.total_pages);
+    }
+  }, [isPlaceholderData, pagination, page]);
 
   const existingFilenames = React.useMemo(
     () => new Set(documents.map((d) => d.filename.toLowerCase())),
@@ -393,23 +438,20 @@ export function DocumentUploadPage() {
   }
 
   const queuedDwgCount = selectedFiles.filter((f) => getExtension(f.name) === ".dwg").length;
-  const parsedDocsCount = documents.filter((d) => d.processing_status === "parsed").length;
+  const totalDocsCount = summary?.total_all ?? pagination?.total_items ?? documents.length;
+  const parsedDocsCount = summary?.parsed_count ?? documents.filter((d) => d.processing_status === "parsed").length;
+  const attentionDocsCount =
+    summary?.attention_count ??
+    documents.filter(
+      (d) =>
+        d.processing_status === "failed" ||
+        d.processing_status === "partial_support" ||
+        d.processing_status === "ocr_required"
+    ).length;
   const attentionDocs = documents.filter(
     (d) => d.processing_status === "failed" || d.processing_status === "partial_support" || d.processing_status === "ocr_required"
   );
   const failedDocs = documents.filter((d) => d.processing_status === "failed");
-
-  const filteredDocuments = documents.filter((doc) => {
-    const matchesSearch =
-      !searchTerm || doc.filename.toLowerCase().includes(searchTerm.toLowerCase());
-    const matchesStatus =
-      statusFilter === "all"
-        ? true
-        : statusFilter === "parsed"
-          ? doc.processing_status === "parsed"
-          : doc.processing_status !== "parsed";
-    return matchesSearch && matchesStatus;
-  });
 
   const presentCategories = new Set(
     documents.filter((d) => d.processing_status === "parsed").map((d) => d.category)
@@ -747,10 +789,10 @@ export function DocumentUploadPage() {
               <CardTitle>Project Document Register</CardTitle>
               <CardDescription>
                 Parser capability, automatic classification, and processing status per file.
-                {documents.length > 0 && ` (${parsedDocsCount} parsed, ${attentionDocs.length} need attention)`}
+                {totalDocsCount > 0 && ` (${parsedDocsCount} parsed, ${attentionDocsCount} need attention)`}
               </CardDescription>
             </div>
-            {documents.length > 0 && (
+            {totalDocsCount > 0 && (
               <div className="flex flex-wrap items-center gap-2">
                 {failedDocs.length > 0 && (
                   <Button
@@ -780,31 +822,58 @@ export function DocumentUploadPage() {
               </div>
             )}
           </div>
-          {documents.length > 0 && (
+          {totalDocsCount > 0 && (
             <div className="flex flex-col gap-2 pt-2 sm:flex-row sm:items-center sm:justify-between">
-              <div className="relative w-full sm:max-w-xs">
-                <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-                <Input
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="Filter by filename..."
-                  className="pl-8"
-                />
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative w-full sm:w-60">
+                  <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                  <Input
+                    value={searchTerm}
+                    onChange={(e) => {
+                      setSearchTerm(e.target.value);
+                      setPage(1);
+                    }}
+                    placeholder="Filter by filename..."
+                    className="pl-8"
+                  />
+                </div>
+                <Select
+                  aria-label="Filter documents by category"
+                  className="h-9 w-48 text-xs"
+                  value={categoryFilter}
+                  onChange={(e) => {
+                    setCategoryFilter(e.target.value);
+                    setPage(1);
+                  }}
+                >
+                  <option value="all">All categories</option>
+                  {DOCUMENT_CATEGORY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </Select>
               </div>
               <div className="flex gap-1.5">
                 <Button
                   type="button"
                   size="sm"
                   variant={statusFilter === "all" ? "default" : "outline"}
-                  onClick={() => setStatusFilter("all")}
+                  onClick={() => {
+                    setStatusFilter("all");
+                    setPage(1);
+                  }}
                 >
-                  All ({documents.length})
+                  All ({totalDocsCount})
                 </Button>
                 <Button
                   type="button"
                   size="sm"
                   variant={statusFilter === "parsed" ? "default" : "outline"}
-                  onClick={() => setStatusFilter("parsed")}
+                  onClick={() => {
+                    setStatusFilter("parsed");
+                    setPage(1);
+                  }}
                 >
                   Parsed ({parsedDocsCount})
                 </Button>
@@ -812,22 +881,25 @@ export function DocumentUploadPage() {
                   type="button"
                   size="sm"
                   variant={statusFilter === "attention" ? "default" : "outline"}
-                  onClick={() => setStatusFilter("attention")}
+                  onClick={() => {
+                    setStatusFilter("attention");
+                    setPage(1);
+                  }}
                 >
-                  Needs Attention ({attentionDocs.length})
+                  Needs Attention ({attentionDocsCount})
                 </Button>
               </div>
             </div>
           )}
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-3">
           {isLoading ? (
             <LoadingPanel label="Loading documents..." />
-          ) : documents.length === 0 ? (
+          ) : totalDocsCount === 0 ? (
             <p className="py-6 text-center text-xs text-muted-foreground">
               No documents uploaded to this project yet.
             </p>
-          ) : filteredDocuments.length === 0 ? (
+          ) : documents.length === 0 ? (
             <p className="py-6 text-center text-xs text-muted-foreground">
               No documents match the current filter.
             </p>
@@ -845,7 +917,7 @@ export function DocumentUploadPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filteredDocuments.map((doc) => (
+                {documents.map((doc) => (
                   <TableRow key={doc.id}>
                     <TableCell className="font-medium">
                       <div>{doc.filename}</div>
@@ -948,6 +1020,16 @@ export function DocumentUploadPage() {
               </TableBody>
             </Table>
           )}
+          <PaginationBar
+            pagination={pagination}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={(next) => {
+              setPageSize(next);
+              setPage(1);
+            }}
+            itemLabel="documents"
+          />
         </CardContent>
       </Card>
 

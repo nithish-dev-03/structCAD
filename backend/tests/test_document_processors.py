@@ -119,9 +119,9 @@ async def test_document_upload_validation_and_processors(test_client):
     assert "not natively supported" in (docs["legacy.dwg"]["error_message"] or "")
 
     # Verify Excel extracted records with provenance
-    ext_res = await test_client.get(f"/api/v1/projects/{pid}/extractions", headers=headers)
+    ext_res = await test_client.get(f"/api/v1/projects/{pid}/extractions?page_size=100", headers=headers)
     assert ext_res.status_code == 200
-    records = ext_res.json()
+    records = ext_res.json()["items"]
     assert any(
         r["member_id"] == "F1"
         and r["field_name"] == "width"

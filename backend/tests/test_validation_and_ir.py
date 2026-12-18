@@ -367,8 +367,8 @@ async def test_bulk_extraction_verify_and_conflict_endpoints(test_client):
     all_recs = {
         r["id"]: r
         for r in (
-            await test_client.get(f"/api/v1/projects/{pid}/extractions", headers=headers)
-        ).json()
+            await test_client.get(f"/api/v1/projects/{pid}/extractions?page_size=100", headers=headers)
+        ).json()["items"]
     }
     assert all_recs[rec_ids[0]]["verification_status"] == "verified"
     assert all_recs[rec_ids[1]]["verification_status"] == "verified"

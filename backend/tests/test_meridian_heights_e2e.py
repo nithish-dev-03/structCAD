@@ -90,22 +90,22 @@ async def test_spreadsheet_bbs_arch_staircase_and_relationships_from_test_datase
     up = await test_client.post(f"/api/v1/projects/{pid}/documents", headers=headers, files=multipart)
     assert up.status_code == 201, up.text
 
-    recs = (await test_client.get(f"/api/v1/projects/{pid}/extractions", headers=headers)).json()
+    f1_a1_recs = (await test_client.get(f"/api/v1/projects/{pid}/extractions?member_id=F1-A1&page_size=100", headers=headers)).json()["items"]
+    ca2_recs = (await test_client.get(f"/api/v1/projects/{pid}/extractions?member_id=C-A2-GF&page_size=100", headers=headers)).json()["items"]
+    d1_recs = (await test_client.get(f"/api/v1/projects/{pid}/extractions?member_id=D1&page_size=100", headers=headers)).json()["items"]
 
     # 1. BBS column 'B' on F1-A1 stays bend_b=400 and NEVER becomes structural width (1800)
-    f1_a1_widths = [r["field_value"] for r in recs if r["member_id"] == "F1-A1" and r["field_name"] == "width"]
-    f1_a1_bend_b = [r["field_value"] for r in recs if r["member_id"] == "F1-A1" and r["field_name"] == "bend_b"]
+    f1_a1_widths = [r["field_value"] for r in f1_a1_recs if r["field_name"] == "width"]
+    f1_a1_bend_b = [r["field_value"] for r in f1_a1_recs if r["field_name"] == "bend_b"]
     assert set(f1_a1_widths) == {"1800"}
     assert "400" in f1_a1_bend_b
 
     # 2. Column C-A2-GF keeps width=400, depth->length=500, and NO duplicated thickness=400
-    ca2_recs = [r for r in recs if r["member_id"] == "C-A2-GF"]
     assert {r["field_value"] for r in ca2_recs if r["field_name"] == "width"} == {"400"}
     assert {r["field_value"] for r in ca2_recs if r["field_name"] == "length"} == {"500"}
     assert not any(r["field_name"] == "thickness" for r in ca2_recs)
 
     # 3. Architectural Door/Window D1 stays isolated as architectural_element (no structural width)
-    d1_recs = [r for r in recs if r["member_id"] == "D1"]
     assert d1_recs and all(r["member_type"] == "architectural_element" for r in d1_recs)
     assert all(r["field_name"].startswith("arch_") for r in d1_recs)
 
@@ -222,9 +222,14 @@ async def test_corrected_dataset_f1_a1_and_independent_beam_column_dxf_e2e(test_
     assert pre_elig["eligible"] is False
     assert pre_elig["status"] == "NEEDS_REVIEW"
 
-    # Verify F1-A1 extractions only -> F1-A1 must become CAD_READY despite B1/B2/B4 beam conflicts elsewhere
-    recs = (await test_client.get(f"/api/v1/projects/{pid}/extractions", headers=headers)).json()
-    f1_a1_ids = [r["id"] for r in recs if r["member_id"] == "F1-A1"]
+    # Verify F1-A1 extractions only via server-side member filter + bulk endpoint
+    f1_a1_recs = (
+        await test_client.get(
+            f"/api/v1/projects/{pid}/extractions?member_id=F1-A1&page_size=100",
+            headers=headers,
+        )
+    ).json()["items"]
+    f1_a1_ids = [r["id"] for r in f1_a1_recs]
     assert len(f1_a1_ids) >= 6
     await test_client.patch(
         f"/api/v1/projects/{pid}/extractions/bulk",
@@ -267,14 +272,17 @@ async def test_corrected_dataset_f1_a1_and_independent_beam_column_dxf_e2e(test_
     assert any("FOOTING F1-A1" in t for t in f1_texts)
     assert any("TOP STEEL: NOT SPECIFIED" in t for t in f1_texts)
 
-    bbs_all = (await test_client.get(f"/api/v1/projects/{pid}/bbs", headers=headers)).json()
+    bbs_all = (await test_client.get(f"/api/v1/projects/{pid}/bbs?member_id=F1-A1&page_size=100", headers=headers)).json()["items"]
     f1_bbs = [b for b in bbs_all if b["member_id"] == "F1-A1"]
     assert len(f1_bbs) == 2
     assert sum(b["quantity"] for b in f1_bbs) == 24
     assert all(b["cut_length_mm"] == 2500.0 and b["shape_code"] == "U-BAR" for b in f1_bbs)
 
     # Independently verify and generate Column C-A2-GF DXF (400 x 500, 8 longitudinal bars)
-    ca2_ids = [r["id"] for r in recs if r["member_id"] == "C-A2-GF"]
+    ca2_recs = (
+        await test_client.get(f"/api/v1/projects/{pid}/extractions?member_id=C-A2-GF&page_size=100", headers=headers)
+    ).json()["items"]
+    ca2_ids = [r["id"] for r in ca2_recs]
     await test_client.patch(
         f"/api/v1/projects/{pid}/extractions/bulk",
         headers=headers,
@@ -292,11 +300,14 @@ async def test_corrected_dataset_f1_a1_and_independent_beam_column_dxf_e2e(test_
     assert len([e for e in ca2_doc.modelspace() if e.dxftype() == "CIRCLE"]) == 8
 
     # Independently test Beam B3-B2-B3-GF (clean) succeeds while B4-A1-B1-GF (conflict) stays blocked
-    b4_ids = [r["id"] for r in recs if r["member_id"] == "B4-A1-B1-GF"]
     await test_client.patch(
         f"/api/v1/projects/{pid}/extractions/bulk",
         headers=headers,
-        json={"record_ids": b4_ids, "verification_status": "verified"},
+        json={
+            "selection_scope": "all_matching",
+            "filters": {"member_id": "B4-A1-B1-GF"},
+            "verification_status": "verified",
+        },
     )
     b4_elig = (
         await test_client.get(
@@ -307,11 +318,14 @@ async def test_corrected_dataset_f1_a1_and_independent_beam_column_dxf_e2e(test_
     assert b4_elig["eligible"] is False
     assert b4_elig["status"] == "CONFLICTING_DATA"
 
-    b3_ids = [r["id"] for r in recs if r["member_id"] == "B3-B2-B3-GF"]
     await test_client.patch(
         f"/api/v1/projects/{pid}/extractions/bulk",
         headers=headers,
-        json={"record_ids": b3_ids, "verification_status": "verified"},
+        json={
+            "selection_scope": "all_matching",
+            "filters": {"member_id": "B3-B2-B3-GF"},
+            "verification_status": "verified",
+        },
     )
     b3_gen = await test_client.post(
         f"/api/v1/projects/{pid}/generate",

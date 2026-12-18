@@ -47,4 +47,18 @@ def test_alembic_upgrade_head_creates_all_tables(tmp_path: Path):
         "audit_logs",
     }
     assert expected.issubset(tables)
+    ext_indexes = {idx["name"] for idx in inspector.get_indexes("extracted_records")}
+    assert {
+        "ix_extracted_project_owner_created_id",
+        "ix_extracted_project_status_inferred",
+        "ix_extracted_project_member_field",
+    }.issubset(ext_indexes)
+    doc_indexes = {idx["name"] for idx in inspector.get_indexes("documents")}
+    assert {
+        "ix_documents_project_owner_created_id",
+        "ix_documents_project_cat_status",
+    }.issubset(doc_indexes)
+
+    command.downgrade(alembic_cfg, "0001_initial_schema")
+    command.upgrade(alembic_cfg, "head")
     get_settings.cache_clear()

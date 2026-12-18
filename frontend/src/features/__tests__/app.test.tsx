@@ -99,24 +99,28 @@ describe("Frontend Foundation & Core Workflows", () => {
   });
 
   it("handles document upload selection and displays uploaded document status", async () => {
-    vi.spyOn(apiClient, "apiRequest").mockResolvedValueOnce([
-      {
-        id: "doc-1",
-        project_id: "proj-1",
-        filename: "F1_footing_schedule.xlsx",
-        file_extension: ".xlsx",
-        mime_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        file_size_bytes: 2048,
-        category: "bar_bending_schedule",
-        processing_status: "parsed",
-        parser_used: "openpyxl",
-        support_level: "full",
-        error_message: null,
-        metadata_json: { sheets: ["F1"] },
-        created_at: "2026-12-17T10:00:00Z",
-        updated_at: "2026-12-17T10:00:00Z",
-      },
-    ]);
+    vi.spyOn(apiClient, "apiRequest").mockResolvedValueOnce({
+      items: [
+        {
+          id: "doc-1",
+          project_id: "proj-1",
+          filename: "F1_footing_schedule.xlsx",
+          file_extension: ".xlsx",
+          mime_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          file_size_bytes: 2048,
+          category: "bar_bending_schedule",
+          processing_status: "parsed",
+          parser_used: "openpyxl",
+          support_level: "full",
+          error_message: null,
+          metadata_json: { sheets: ["F1"] },
+          created_at: "2026-12-17T10:00:00Z",
+          updated_at: "2026-12-17T10:00:00Z",
+        },
+      ],
+      pagination: { page: 1, page_size: 25, total_items: 1, total_pages: 1, has_next: false, has_previous: false },
+      summary: { total_all: 1, parsed_count: 1, attention_count: 0, failed_count: 0 },
+    });
 
     renderWithProviders(<DocumentUploadPage />);
     expect(await screen.findByText("F1_footing_schedule.xlsx")).toBeInTheDocument();
@@ -182,26 +186,32 @@ describe("Frontend Foundation & Core Workflows", () => {
       .spyOn(apiClient, "apiRequest")
       .mockImplementation(async (path: string, options?: RequestInit) => {
         if (path.includes("/extractions")) {
-          return [
-            {
-              id: "ext-1",
-              project_id: "proj-1",
-              document_id: "doc-1",
-              member_id: "F1",
-              member_type: "isolated_footing",
-              field_name: "width",
-              field_value: "1500",
-              unit: "mm",
-              source_reference: "F1_schedule.xlsx",
-              original_text: "1500",
-              extraction_method: "deterministic_parser",
-              confidence: 1.0,
-              verification_status: "verified",
-              is_inferred: false,
-              notes: null,
-              created_at: "2026-12-17T10:00:00Z",
-            },
-          ];
+          return {
+            items: [
+              {
+                id: "ext-1",
+                project_id: "proj-1",
+                document_id: "doc-1",
+                member_id: "F1",
+                member_type: "isolated_footing",
+                field_name: "width",
+                field_value: "1500",
+                unit: "mm",
+                source_reference: "F1_schedule.xlsx",
+                original_text: "1500",
+                extraction_method: "deterministic_parser",
+                confidence: 1.0,
+                verification_status: "verified",
+                is_inferred: false,
+                notes: null,
+                created_at: "2026-12-17T10:00:00Z",
+              },
+            ],
+            pagination: { page: 1, page_size: 100, total_items: 1, total_pages: 1, has_next: false, has_previous: false },
+          };
+        }
+        if (path.includes("/bbs")) {
+          return { items: [], pagination: { page: 1, page_size: 100, total_items: 0, total_pages: 0, has_next: false, has_previous: false } };
         }
         if (path.includes("/generations")) {
           return [];
@@ -309,7 +319,18 @@ describe("Frontend Foundation & Core Workflows", () => {
           },
         ];
       }
-      if (path.includes("/extractions")) return [];
+      if (path.includes("/extractions")) {
+        return {
+          items: [],
+          pagination: { page: 1, page_size: 100, total_items: 0, total_pages: 0, has_next: false, has_previous: false },
+        };
+      }
+      if (path.includes("/bbs")) {
+        return {
+          items: [],
+          pagination: { page: 1, page_size: 100, total_items: 0, total_pages: 0, has_next: false, has_previous: false },
+        };
+      }
       if (path.includes("/eligibility")) {
         return {
           eligible: false,
@@ -375,49 +396,65 @@ describe("Frontend Foundation & Core Workflows", () => {
         if (path.includes("/extractions/bulk") && options?.method === "PATCH") {
           const body = JSON.parse(String(options.body));
           return {
-            updated_count: body.record_ids.length,
+            requested_count: body.record_ids?.length ?? 2,
+            unique_requested_count: body.record_ids?.length ?? 2,
+            updated_count: body.record_ids?.length ?? 2,
+            not_found_count: 0,
             verification_status: body.verification_status,
+            selection_scope: body.selection_scope ?? "selected_ids",
+            success: true,
+          };
+        }
+        if (path.includes("/documents")) {
+          return {
+            items: [],
+            pagination: { page: 1, page_size: 1, total_items: 0, total_pages: 0, has_next: false, has_previous: false },
+            summary: { total_all: 0 },
           };
         }
         if (path.includes("/extractions")) {
-          return [
-            {
-              id: "r-1",
-              project_id: "proj-1",
-              document_id: "doc-1",
-              member_id: "F1",
-              member_type: "isolated_footing",
-              field_name: "width",
-              field_value: "1500",
-              unit: "mm",
-              source_reference: "F1.pdf",
-              original_text: "1500",
-              extraction_method: "deterministic_parser",
-              confidence: 1.0,
-              verification_status: "unverified",
-              is_inferred: false,
-              notes: null,
-              created_at: "2026-12-17T10:00:00Z",
-            },
-            {
-              id: "r-2",
-              project_id: "proj-1",
-              document_id: "doc-1",
-              member_id: "F1",
-              member_type: "isolated_footing",
-              field_name: "length",
-              field_value: "1500",
-              unit: "mm",
-              source_reference: "F1.pdf",
-              original_text: "1500",
-              extraction_method: "deterministic_parser",
-              confidence: 1.0,
-              verification_status: "unverified",
-              is_inferred: false,
-              notes: null,
-              created_at: "2026-12-17T10:00:00Z",
-            },
-          ];
+          return {
+            items: [
+              {
+                id: "r-1",
+                project_id: "proj-1",
+                document_id: "doc-1",
+                member_id: "F1",
+                member_type: "isolated_footing",
+                field_name: "width",
+                field_value: "1500",
+                unit: "mm",
+                source_reference: "F1.pdf",
+                original_text: "1500",
+                extraction_method: "deterministic_parser",
+                confidence: 1.0,
+                verification_status: "unverified",
+                is_inferred: false,
+                notes: null,
+                created_at: "2026-12-17T10:00:00Z",
+              },
+              {
+                id: "r-2",
+                project_id: "proj-1",
+                document_id: "doc-1",
+                member_id: "F1",
+                member_type: "isolated_footing",
+                field_name: "length",
+                field_value: "1500",
+                unit: "mm",
+                source_reference: "F1.pdf",
+                original_text: "1500",
+                extraction_method: "deterministic_parser",
+                confidence: 1.0,
+                verification_status: "unverified",
+                is_inferred: false,
+                notes: null,
+                created_at: "2026-12-17T10:00:00Z",
+              },
+            ],
+            pagination: { page: 1, page_size: 25, total_items: 2, total_pages: 1, has_next: false, has_previous: false },
+            summary: { total_all: 2, direct_facts_count: 2, inferred_or_unverified_count: 2 },
+          };
         }
         return [];
       });
@@ -427,15 +464,20 @@ describe("Frontend Foundation & Core Workflows", () => {
 
     // Top select-all toggle selects both visible rows
     await userEvent.click(screen.getByLabelText(/toggle all visible rows/i));
-    expect(screen.getByText(/2 selected \(2\/2 visible\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/2 selected across pages \(2\/2 on page\)/i)).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: /verify selected \(2\)/i }));
+    await userEvent.click(await screen.findByRole("button", { name: /confirm bulk update/i }));
     await waitFor(() => {
       expect(apiSpy).toHaveBeenCalledWith(
         "/projects/proj-1/extractions/bulk",
         expect.objectContaining({
           method: "PATCH",
-          body: JSON.stringify({ record_ids: ["r-1", "r-2"], verification_status: "verified" }),
+          body: JSON.stringify({
+            selection_scope: "selected_ids",
+            record_ids: ["r-1", "r-2"],
+            verification_status: "verified",
+          }),
         })
       );
     });
@@ -443,12 +485,17 @@ describe("Frontend Foundation & Core Workflows", () => {
     // Individual row checkbox -> Flag Conflict Selected
     await userEvent.click(screen.getByLabelText(/select f1 length/i));
     await userEvent.click(screen.getByRole("button", { name: /flag conflict selected \(1\)/i }));
+    await userEvent.click(await screen.findByRole("button", { name: /confirm bulk update/i }));
     await waitFor(() => {
       expect(apiSpy).toHaveBeenCalledWith(
         "/projects/proj-1/extractions/bulk",
         expect.objectContaining({
           method: "PATCH",
-          body: JSON.stringify({ record_ids: ["r-2"], verification_status: "conflicting" }),
+          body: JSON.stringify({
+            selection_scope: "selected_ids",
+            record_ids: ["r-2"],
+            verification_status: "conflicting",
+          }),
         })
       );
     });
@@ -458,25 +505,29 @@ describe("Frontend Foundation & Core Workflows", () => {
     const apiSpy = vi
       .spyOn(apiClient, "apiRequest")
       .mockImplementation(async (path: string, opts?: RequestInit) => {
-        if (path.endsWith("/documents") && (!opts?.method || opts.method === "GET")) {
-          return [
-            {
-              id: "doc-img-1",
-              project_id: "proj-1",
-              filename: "Gemini_Generated_Image.png",
-              file_extension: ".png",
-              mime_type: "image/png",
-              file_size_bytes: 4096,
-              category: "structural_drawing",
-              processing_status: "parsed",
-              parser_used: "pillow+ocr",
-              support_level: "full",
-              error_message: "Text extracted via OCR/Vision; verify dimensions and labels before CAD generation.",
-              metadata_json: { ocr_used: true },
-              created_at: "2026-12-18T12:00:00Z",
-              updated_at: "2026-12-18T12:00:00Z",
-            },
-          ];
+        if (path.includes("/documents") && (!opts?.method || opts.method === "GET")) {
+          return {
+            items: [
+              {
+                id: "doc-img-1",
+                project_id: "proj-1",
+                filename: "Gemini_Generated_Image.png",
+                file_extension: ".png",
+                mime_type: "image/png",
+                file_size_bytes: 4096,
+                category: "structural_drawing",
+                processing_status: "parsed",
+                parser_used: "pillow+ocr",
+                support_level: "full",
+                error_message: "Text extracted via OCR/Vision; verify dimensions and labels before CAD generation.",
+                metadata_json: { ocr_used: true },
+                created_at: "2026-12-18T12:00:00Z",
+                updated_at: "2026-12-18T12:00:00Z",
+              },
+            ],
+            pagination: { page: 1, page_size: 25, total_items: 1, total_pages: 1, has_next: false, has_previous: false },
+            summary: { total_all: 1, parsed_count: 1, attention_count: 0, failed_count: 0 },
+          };
         }
         if (path === "/documents/doc-img-1" && opts?.method === "PATCH") {
           return {

@@ -364,6 +364,39 @@ export interface ReviewRecord {
   reviewed_at: string | null;
 }
 
+export interface PaginationMeta {
+  page: number;
+  page_size: number;
+  total_items: number;
+  total_pages: number;
+  has_next: boolean;
+  has_previous: boolean;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  pagination: PaginationMeta;
+  summary?: Record<string, number>;
+}
+
+export interface ExtractionFilterParams {
+  search?: string;
+  verification_status?: string;
+  is_inferred?: boolean;
+  member_id?: string;
+  field_name?: string;
+}
+
+export interface BulkExtractionResponse {
+  requested_count: number;
+  unique_requested_count: number;
+  updated_count: number;
+  not_found_count: number;
+  verification_status: string;
+  selection_scope: "selected_ids" | "all_matching";
+  success: boolean;
+}
+
 export interface DashboardSummary {
   total_projects: number;
   total_documents: number;

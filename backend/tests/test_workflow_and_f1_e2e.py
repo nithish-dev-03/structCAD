@@ -206,8 +206,8 @@ async def test_f1_footing_end_to_end_workflow_cad_bbs_and_approval(test_client):
 
     # Verify all extracted records as engineer
     all_records = (
-        await test_client.get(f"/api/v1/projects/{pid}/extractions", headers=headers)
-    ).json()
+        await test_client.get(f"/api/v1/projects/{pid}/extractions?page_size=100", headers=headers)
+    ).json()["items"]
     for rec in all_records:
         patch_res = await test_client.patch(
             f"/api/v1/extraction/{rec['id']}",
@@ -246,7 +246,7 @@ async def test_f1_footing_end_to_end_workflow_cad_bbs_and_approval(test_client):
     assert drawing["validation_report"]["entity_count"] > 10
 
     # Step 6: Inspect generated BBS rows
-    bbs_rows = (await test_client.get(f"/api/v1/projects/{pid}/bbs", headers=headers)).json()
+    bbs_rows = (await test_client.get(f"/api/v1/projects/{pid}/bbs?page_size=100", headers=headers)).json()["items"]
     assert len(bbs_rows) == 2
     assert all(row["approval_status"] == "pending_review" for row in bbs_rows)
     assert bbs_rows[0]["bar_diameter_mm"] == 12.0
@@ -283,7 +283,7 @@ async def test_f1_footing_end_to_end_workflow_cad_bbs_and_approval(test_client):
     ).json()
     assert drawing_after["approval_status"] == "approved"
 
-    bbs_after = (await test_client.get(f"/api/v1/projects/{pid}/bbs", headers=headers)).json()
+    bbs_after = (await test_client.get(f"/api/v1/projects/{pid}/bbs?page_size=100", headers=headers)).json()["items"]
     assert all(row["approval_status"] == "approved" for row in bbs_after)
 
     # Step 9: Delete workflow job (other user blocked, owner succeeds)

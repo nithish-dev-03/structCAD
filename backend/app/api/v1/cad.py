@@ -1,15 +1,17 @@
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
 from app.cad_generation.validator import extract_dxf_preview_payload
 from app.core.config import get_settings
 from app.core.security import safe_resolve_path
+from app.db.pagination import paginate_scalars
 from app.db.session import get_db
 from app.models.user import User
 from app.models.workflow import GeneratedDrawing, GeneratedSchedule, ReviewRecord
@@ -22,6 +24,7 @@ from app.schemas.engineering import (
     ReviewActionRequest,
     ReviewRecordRead,
 )
+from app.schemas.pagination import PaginatedResponse
 from app.services.audit_service import record_audit_log
 from app.services.cad_service import CadOrchestrationService
 from app.validation.rules import check_member_cad_eligibility
@@ -172,24 +175,67 @@ async def preview_generated_dxf(
     return extract_dxf_preview_payload(file_path)
 
 
-@router.get("/projects/{project_id}/bbs", response_model=list[BBSRowRead])
+@router.get("/projects/{project_id}/bbs", response_model=PaginatedResponse[BBSRowRead])
 async def list_project_bbs(
     project_id: str,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=500),
+    search: Optional[str] = Query(default=None, max_length=256),
+    member_id: Optional[str] = Query(default=None, max_length=64),
+    approval_status: Optional[str] = Query(default=None, max_length=32),
+    sort_by: Literal["bar_mark", "total_weight_kg"] = Query(default="bar_mark"),
+    sort_dir: Literal["asc", "desc"] = Query(default="asc"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     await ProjectRepository.get_owned(db, project_id, current_user.id)
-    rows = (
-        await db.scalars(
-            select(GeneratedSchedule)
-            .where(
-                GeneratedSchedule.project_id == project_id,
-                GeneratedSchedule.owner_id == current_user.id,
+    clauses = [
+        GeneratedSchedule.project_id == project_id,
+        GeneratedSchedule.owner_id == current_user.id,
+    ]
+    if search and search.strip():
+        pat = f"%{search.strip()}%"
+        clauses.append(
+            or_(
+                GeneratedSchedule.bar_mark.ilike(pat),
+                GeneratedSchedule.member_id.ilike(pat),
+                GeneratedSchedule.shape_code.ilike(pat),
             )
-            .order_by(GeneratedSchedule.bar_mark.asc())
         )
-    ).all()
-    return [BBSRowRead.model_validate(r) for r in rows]
+    if member_id and member_id.strip():
+        clauses.append(func.upper(GeneratedSchedule.member_id) == member_id.strip().upper())
+    if approval_status and approval_status.strip() and approval_status.strip().lower() != "all":
+        clauses.append(GeneratedSchedule.approval_status == approval_status.strip())
+
+    sort_col = (
+        GeneratedSchedule.total_weight_kg
+        if sort_by == "total_weight_kg"
+        else GeneratedSchedule.bar_mark
+    )
+    order_clause = sort_col.desc() if sort_dir == "desc" else sort_col.asc()
+    stmt = (
+        select(GeneratedSchedule)
+        .where(*clauses)
+        .order_by(order_clause, GeneratedSchedule.id.asc())
+    )
+    rows, pagination = await paginate_scalars(db, stmt=stmt, page=page, page_size=page_size)
+
+    agg = (
+        await db.execute(
+            select(
+                func.coalesce(func.sum(GeneratedSchedule.total_length_m), 0.0),
+                func.coalesce(func.sum(GeneratedSchedule.total_weight_kg), 0.0),
+            ).where(*clauses)
+        )
+    ).one()
+    return PaginatedResponse(
+        items=[BBSRowRead.model_validate(r) for r in rows],
+        pagination=pagination,
+        summary={
+            "total_length_m": round(float(agg[0] or 0.0), 3),
+            "total_weight_kg": round(float(agg[1] or 0.0), 2),
+        },
+    )
 
 
 @router.get("/projects/{project_id}/reviews", response_model=list[ReviewRecordRead])

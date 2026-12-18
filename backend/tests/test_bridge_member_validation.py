@@ -136,8 +136,8 @@ async def test_bridge_member_aware_validation_and_exclusions(test_client):
 
     # Case 11: Extracted schedule records retain document provenance, units, & member types
     ext_records = (
-        await test_client.get(f"/api/v1/projects/{pid}/extractions", headers=headers)
-    ).json()
+        await test_client.get(f"/api/v1/projects/{pid}/extractions?page_size=100", headers=headers)
+    ).json()["items"]
     assert len(ext_records) > 20
     g1_width = next(
         r for r in ext_records if r["member_id"] == "G1-S1" and r["field_name"] == "width"

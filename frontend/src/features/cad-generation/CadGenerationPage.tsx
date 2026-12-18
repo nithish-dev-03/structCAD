@@ -34,11 +34,13 @@ export function CadGenerationPage() {
     enabled: Boolean(activeProjectId),
   });
 
-  const { data: extractions = [] } = useQuery({
-    queryKey: ["extractions", activeProjectId],
-    queryFn: () => documentService.listProjectExtractions(activeProjectId!),
-    enabled: Boolean(activeProjectId),
+  const { data: extractionsPage } = useQuery({
+    queryKey: ["extractions", activeProjectId, "member-lookup"],
+    queryFn: () => documentService.listProjectExtractions(activeProjectId!, { page: 1, page_size: 100 }),
+    enabled: Boolean(activeProjectId) && membersRegistry.length === 0,
   });
+
+  const extractions = extractionsPage?.items ?? [];
 
   const { data: drawings = [], isLoading } = useQuery({
     queryKey: ["generations", activeProjectId],
@@ -46,11 +48,18 @@ export function CadGenerationPage() {
     enabled: Boolean(activeProjectId),
   });
 
-  const { data: bbsRows = [] } = useQuery({
-    queryKey: ["bbs", activeProjectId],
-    queryFn: () => cadService.listBbs(activeProjectId!),
+  const { data: bbsPage } = useQuery({
+    queryKey: ["bbs", activeProjectId, selectedDrawing?.member_id ?? "all"],
+    queryFn: () =>
+      cadService.listBbs(activeProjectId!, {
+        page: 1,
+        page_size: 100,
+        member_id: selectedDrawing?.member_id,
+      }),
     enabled: Boolean(activeProjectId),
   });
+
+  const bbsRows = bbsPage?.items ?? [];
 
   const { data: eligibility } = useQuery({
     queryKey: ["cad-eligibility", activeProjectId, memberId, drawingType],

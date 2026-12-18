@@ -1,9 +1,9 @@
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_document_classifier_dep, get_ocr_provider_dep
@@ -16,11 +16,13 @@ from app.models.engineering import ExtractedRecord
 from app.models.user import User
 from app.repositories.project_repo import ProjectRepository
 from app.schemas.engineering import (
+    BulkExtractionStatusResponse,
     BulkExtractionStatusUpdate,
     ExtractedRecordCreate,
     ExtractedRecordRead,
     ExtractedRecordUpdate,
 )
+from app.schemas.pagination import PaginatedResponse
 from app.schemas.project import DocumentCategoryLiteral, DocumentRead, DocumentUpdate
 from app.services.audit_service import record_audit_log
 from app.services.document_service import DocumentService
@@ -51,16 +53,32 @@ async def upload_documents(
     return [DocumentRead.model_validate(d) for d in docs]
 
 
-@router.get("/projects/{project_id}/documents", response_model=list[DocumentRead])
+@router.get("/projects/{project_id}/documents", response_model=PaginatedResponse[DocumentRead])
 async def list_project_documents(
     project_id: str,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=500),
+    search: Optional[str] = Query(default=None, max_length=256),
+    category: Optional[str] = Query(default=None, max_length=64),
+    processing_status: Optional[str] = Query(default=None, max_length=32),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    docs = await DocumentService.list_by_project(
-        db, project_id=project_id, owner_id=current_user.id
+    docs, pagination, summary = await DocumentService.list_by_project_paginated(
+        db,
+        project_id=project_id,
+        owner_id=current_user.id,
+        page=page,
+        page_size=page_size,
+        search=search,
+        category=category,
+        processing_status=processing_status,
     )
-    return [DocumentRead.model_validate(d) for d in docs]
+    return PaginatedResponse(
+        items=[DocumentRead.model_validate(d) for d in docs],
+        pagination=pagination,
+        summary=summary,
+    )
 
 
 @router.get("/documents/{document_id}", response_model=DocumentRead)
@@ -150,24 +168,36 @@ async def get_document_extractions(
     return [ExtractedRecordRead.model_validate(r) for r in rows]
 
 
-@router.get("/projects/{project_id}/extractions", response_model=list[ExtractedRecordRead])
+@router.get("/projects/{project_id}/extractions", response_model=PaginatedResponse[ExtractedRecordRead])
 async def list_project_extractions(
     project_id: str,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=500),
+    search: Optional[str] = Query(default=None, max_length=256),
+    verification_status: Optional[str] = Query(default=None, max_length=32),
+    is_inferred: Optional[bool] = Query(default=None),
+    member_id: Optional[str] = Query(default=None, max_length=64),
+    field_name: Optional[str] = Query(default=None, max_length=128),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    await ProjectRepository.get_owned(db, project_id, current_user.id)
-    rows = (
-        await db.scalars(
-            select(ExtractedRecord)
-            .where(
-                ExtractedRecord.project_id == project_id,
-                ExtractedRecord.owner_id == current_user.id,
-            )
-            .order_by(ExtractedRecord.created_at.desc())
-        )
-    ).all()
-    return [ExtractedRecordRead.model_validate(r) for r in rows]
+    rows, pagination, summary = await DocumentService.list_extractions_paginated(
+        db,
+        project_id=project_id,
+        owner_id=current_user.id,
+        page=page,
+        page_size=page_size,
+        search=search,
+        verification_status=verification_status,
+        is_inferred=is_inferred,
+        member_id=member_id,
+        field_name=field_name,
+    )
+    return PaginatedResponse(
+        items=[ExtractedRecordRead.model_validate(r) for r in rows],
+        pagination=pagination,
+        summary=summary,
+    )
 
 
 @router.post("/projects/{project_id}/extractions", response_model=ExtractedRecordRead, status_code=201)
@@ -234,40 +264,18 @@ async def update_extraction_record(
     return ExtractedRecordRead.model_validate(record)
 
 
-@router.patch("/projects/{project_id}/extractions/bulk")
+@router.patch("/projects/{project_id}/extractions/bulk", response_model=BulkExtractionStatusResponse)
 async def bulk_update_extraction_records(
     project_id: str,
     payload: BulkExtractionStatusUpdate,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Bulk-update verification_status for selected project extraction records with audit logging."""
-    await ProjectRepository.get_owned(db, project_id, current_user.id)
-
-    values_to_set: dict[str, object] = {"verification_status": payload.verification_status}
-    if payload.notes is not None:
-        values_to_set["notes"] = payload.notes
-
-    res = await db.execute(
-        update(ExtractedRecord)
-        .where(
-            ExtractedRecord.project_id == project_id,
-            ExtractedRecord.owner_id == current_user.id,
-            ExtractedRecord.id.in_(payload.record_ids),
-        )
-        .values(**values_to_set)
-    )
-    updated_count = int(res.rowcount or 0)
-    await record_audit_log(
+    """Chunked, transaction-safe bulk verification_status update with audit logging."""
+    result = await DocumentService.bulk_update_extractions(
         db,
-        user_id=current_user.id,
         project_id=project_id,
-        action="EXTRACTION_BULK_REVIEWED",
-        resource_type="extracted_record",
-        details=f"Updated {updated_count} record(s) to verification_status={payload.verification_status}",
+        owner_id=current_user.id,
+        payload=payload,
     )
-    await db.commit()
-    return {
-        "updated_count": updated_count,
-        "verification_status": payload.verification_status,
-    }
+    return BulkExtractionStatusResponse(**result)

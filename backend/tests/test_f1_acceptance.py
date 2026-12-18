@@ -89,7 +89,7 @@ async def test_f1_real_sample_acceptance_pipeline(test_client):
         )
 
     # Ensure any fallback-extracted F1 records are verified as well
-    all_recs = (await test_client.get(f"/api/v1/projects/{pid}/extractions", headers=headers)).json()
+    all_recs = (await test_client.get(f"/api/v1/projects/{pid}/extractions?page_size=100", headers=headers)).json()["items"]
     for r in all_recs:
         if r["verification_status"] != "verified":
             await test_client.patch(
@@ -127,7 +127,7 @@ async def test_f1_real_sample_acceptance_pipeline(test_client):
         expected_text = expected_pdf[0].get_text("text")
     assert "T12" in expected_text and "10" in expected_text
 
-    bbs_rows = (await test_client.get(f"/api/v1/projects/{pid}/bbs", headers=headers)).json()
+    bbs_rows = (await test_client.get(f"/api/v1/projects/{pid}/bbs?page_size=100", headers=headers)).json()["items"]
     assert len(bbs_rows) == 2
     assert {r["bar_mark"] for r in bbs_rows} == {"32", "33"}
     for row in bbs_rows:

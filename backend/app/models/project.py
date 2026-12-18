@@ -34,7 +34,11 @@ class Project(Base, TimestampMixin):
 
 class Document(Base, TimestampMixin):
     __tablename__ = "documents"
-    __table_args__ = (Index("ix_documents_project_owner", "project_id", "owner_id"),)
+    __table_args__ = (
+        Index("ix_documents_project_owner", "project_id", "owner_id"),
+        Index("ix_documents_project_owner_created_id", "project_id", "owner_id", "created_at", "id"),
+        Index("ix_documents_project_cat_status", "project_id", "owner_id", "category", "processing_status"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     project_id: Mapped[str] = mapped_column(
