@@ -29,8 +29,12 @@ def _make_pdf_bytes(text: str = "Architectural Plan Grid A-B, Room 101") -> byte
 
 def _make_dxf_bytes() -> bytes:
     doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
     msp = doc.modelspace()
     msp.add_text("FOOTING F1 1500x1500x400", height=25)
+    msp.add_lwpolyline([(0, 0), (1500, 0), (1500, 1500), (0, 1500)], close=True)
+    msp.add_line((50, 50), (1450, 50))
+    msp.add_circle((750, 750), radius=20)
     sio = io.StringIO()
     doc.write(sio)
     return sio.getvalue().encode("utf-8")
@@ -101,6 +105,12 @@ async def test_document_upload_validation_and_processors(test_client):
     assert docs["F1_schedule.xlsx"]["support_level"] == "full"
     assert docs["arch_plan.pdf"]["category"] == "architectural_drawing"
     assert docs["ref_F1.dxf"]["processing_status"] == "parsed"
+    dxf_meta = docs["ref_F1.dxf"]["metadata_json"]
+    assert dxf_meta["units_label"] == "mm"
+    assert dxf_meta["entity_counts"]["LWPOLYLINE"] == 1
+    assert dxf_meta["entity_counts"]["LINE"] == 1
+    assert dxf_meta["entity_counts"]["CIRCLE"] == 1
+    assert dxf_meta["extents"]["width"] == 1500.0
     assert docs["F1_bbs.SDI"]["processing_status"] == "parsed"
     assert docs["F1_bbs.SDI"]["support_level"] == "full"
     assert docs["F1_bbs.SDI"]["category"] == "bar_bending_schedule"

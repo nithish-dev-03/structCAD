@@ -193,6 +193,46 @@ export interface ProcessingJob {
   updated_at: string;
 }
 
+export interface MemberEligibilityResponse {
+  eligible: boolean;
+  status:
+    | "INCOMPLETE"
+    | "NEEDS_REVIEW"
+    | "CONFLICTING_DATA"
+    | "GENERATION_BLOCKED"
+    | "CAD_READY";
+  member_id: string;
+  drawing_type: string;
+  reasons: string[];
+  missing_fields: Array<{ field_name: string; description: string }>;
+  unverified_fields: Array<{
+    field_name: string;
+    record_id: string;
+    value: string | null;
+    verification_status: string;
+    extraction_method: string;
+    source_reference: string | null;
+  }>;
+  conflicts: Array<{ field_name: string; message: string }>;
+  failed_rules: Array<{ rule_code: string; message: string }>;
+  source_documents: string[];
+}
+
+export type DxfPrimitive =
+  | { type: "line"; layer: string; color: string; x1: number; y1: number; x2: number; y2: number }
+  | { type: "polyline"; layer: string; color: string; points: Array<[number, number]>; closed: boolean }
+  | { type: "circle"; layer: string; color: string; cx: number; cy: number; r: number }
+  | { type: "text"; layer: string; color: string; x: number; y: number; height: number; text: string };
+
+export interface DxfPreviewPayload {
+  dxf_version: string;
+  insunits: number;
+  layers: Array<{ name: string; color: string }>;
+  bounds: { min_x: number; min_y: number; max_x: number; max_y: number };
+  primitives: DxfPrimitive[];
+  unsupported_entities: string[];
+}
+
 export interface GeneratedDrawing {
   id: string;
   project_id: string;

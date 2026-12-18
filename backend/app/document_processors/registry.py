@@ -1,6 +1,11 @@
 from pathlib import Path
 
-from app.document_processors.base import DocumentProcessor, OCRProvider, ParsedDocumentResult
+from app.document_processors.base import (
+    DocumentProcessor,
+    OCRProvider,
+    ParsedDocumentResult,
+    TesseractOCRProvider,
+)
 from app.document_processors.cad_processor import DWGProcessor, DXFProcessor
 from app.document_processors.classifier import classify_document
 from app.document_processors.docx_image_processor import DocxProcessor, ImageProcessor
@@ -13,8 +18,9 @@ class ProcessorRegistry:
     """Maps validated file extensions to specialized document processors."""
 
     def __init__(self, ocr_provider: OCRProvider | None = None) -> None:
+        effective_ocr = ocr_provider or TesseractOCRProvider()
         self._processors: dict[str, DocumentProcessor] = {
-            ".pdf": PDFProcessor(ocr_provider=ocr_provider),
+            ".pdf": PDFProcessor(ocr_provider=effective_ocr),
             ".xlsx": ExcelProcessor(),
             ".xls": ExcelProcessor(),
             ".csv": CSVProcessor(),
@@ -22,9 +28,9 @@ class ProcessorRegistry:
             ".dxf": DXFProcessor(),
             ".dwg": DWGProcessor(),
             ".sdi": SDIProcessor(),
-            ".png": ImageProcessor(ocr_provider=ocr_provider),
-            ".jpg": ImageProcessor(ocr_provider=ocr_provider),
-            ".jpeg": ImageProcessor(ocr_provider=ocr_provider),
+            ".png": ImageProcessor(ocr_provider=effective_ocr),
+            ".jpg": ImageProcessor(ocr_provider=effective_ocr),
+            ".jpeg": ImageProcessor(ocr_provider=effective_ocr),
         }
 
     def process_file(self, file_path: Path, filename: str) -> tuple[ParsedDocumentResult, str]:

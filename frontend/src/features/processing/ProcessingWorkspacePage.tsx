@@ -1,7 +1,7 @@
 import React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { Cpu, Play, RefreshCw, RotateCcw, ShieldAlert, Trash2 } from "lucide-react";
+import { Cpu, Play, RefreshCw, RotateCcw, ShieldAlert, Trash2, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import { workflowService } from "@/services/projectService";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -102,6 +102,17 @@ export function ProcessingWorkspacePage() {
     },
   });
 
+  const cancelMutation = useMutation({
+    mutationFn: (jobId: string) => workflowService.cancelJob(jobId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["jobs", activeProjectId] });
+      toast.info("Workflow run cancelled");
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to cancel workflow run");
+    },
+  });
+
   if (!activeProjectId) {
     return (
       <EmptyState
@@ -178,6 +189,20 @@ export function ProcessingWorkspacePage() {
               </div>
               <div className="flex items-center gap-2">
                 <StatusBadge status={activeJob.status} />
+                {(activeJob.status === "queued" ||
+                  activeJob.status === "processing" ||
+                  activeJob.status === "waiting_for_review") && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    title="Cancel workflow run"
+                    disabled={cancelMutation.isPending}
+                    onClick={() => cancelMutation.mutate(activeJob.id)}
+                  >
+                    <XCircle className="h-4 w-4 text-amber-600" />
+                  </Button>
+                )}
                 <Button
                   type="button"
                   size="sm"

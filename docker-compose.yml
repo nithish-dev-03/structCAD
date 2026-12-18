@@ -21,7 +21,9 @@ services:
     env_file:
       - ./backend/.env
     environment:
-      DATABASE_URL: postgresql+asyncpg://structcad:change-me-local-dev@postgres:5432/structural_cad
+      # Uses container postgres host by default without clobbering host dev backend/.env;
+      # override via DOCKER_DATABASE_URL if targeting an external Postgres instance.
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql+asyncpg://structcad:change-me-local-dev@postgres:5432/structural_cad}
     ports:
       - "8000:8000"
     depends_on:

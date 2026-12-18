@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.integrations.google_genai.client import AIConfigurationError, get_gemini_embeddings
-from app.models.project import DocumentChunk, EmbeddingRecord
+from app.models.project import Document, DocumentChunk, EmbeddingRecord
 
 logger = logging.getLogger(__name__)
 
@@ -111,26 +111,50 @@ class ProjectVectorStore:
         return len(pending)
 
     async def _keyword_fallback(
-        self, db: AsyncSession, *, project_id: str, owner_id: str, top_k: int
+        self,
+        db: AsyncSession,
+        *,
+        project_id: str,
+        owner_id: str,
+        top_k: int,
+        category_filter: str | None = None,
     ) -> list[dict]:
-        rows = (
-            await db.scalars(
-                select(DocumentChunk)
-                .where(
-                    DocumentChunk.project_id == project_id,
-                    DocumentChunk.owner_id == owner_id,
-                )
-                .limit(top_k)
+        stmt = (
+            select(DocumentChunk, Document)
+            .join(Document, Document.id == DocumentChunk.document_id)
+            .where(
+                DocumentChunk.project_id == project_id,
+                DocumentChunk.owner_id == owner_id,
+                Document.processing_status == "parsed",
             )
-        ).all()
+        )
+        if category_filter:
+            stmt = stmt.where(Document.category == category_filter)
+        rows = (await db.execute(stmt.order_by(Document.updated_at.desc()).limit(top_k))).all()
+        if not rows:
+            # Fallback without category/status filter if needed
+            rows = (
+                await db.execute(
+                    select(DocumentChunk, Document)
+                    .join(Document, Document.id == DocumentChunk.document_id)
+                    .where(
+                        DocumentChunk.project_id == project_id,
+                        DocumentChunk.owner_id == owner_id,
+                    )
+                    .limit(top_k)
+                )
+            ).all()
         return [
             {
-                "chunk_id": r.id,
-                "source_reference": r.source_reference,
-                "content": r.content[:400],
+                "chunk_id": chunk.id,
+                "document_id": doc.id,
+                "filename": doc.filename,
+                "category": doc.category,
+                "source_reference": chunk.source_reference,
+                "content": chunk.content[:400],
                 "score": None,
             }
-            for r in rows
+            for chunk, doc in rows
         ]
 
     async def search_similar_chunks(
@@ -141,12 +165,17 @@ class ProjectVectorStore:
         owner_id: str,
         query: str,
         top_k: int = 4,
+        category_filter: str | None = None,
     ) -> list[dict]:
         """Retrieve relevant project chunks strictly scoped by project_id AND owner_id."""
         provider = self._get_provider()
         if provider is None:
             return await self._keyword_fallback(
-                db, project_id=project_id, owner_id=owner_id, top_k=top_k
+                db,
+                project_id=project_id,
+                owner_id=owner_id,
+                top_k=top_k,
+                category_filter=category_filter,
             )
 
         try:
@@ -154,7 +183,11 @@ class ProjectVectorStore:
         except Exception as exc:
             logger.warning("Gemini query embedding failed (%s); using keyword fallback.", exc)
             return await self._keyword_fallback(
-                db, project_id=project_id, owner_id=owner_id, top_k=top_k
+                db,
+                project_id=project_id,
+                owner_id=owner_id,
+                top_k=top_k,
+                category_filter=category_filter,
             )
         dialect_name = db.bind.dialect.name if db.bind else "sqlite"
 
@@ -163,54 +196,71 @@ class ProjectVectorStore:
                 stmt = (
                     select(
                         DocumentChunk,
+                        Document,
                         type_coerce(EmbeddingRecord.vector, Vector)
                         .cosine_distance(query_vec)
                         .label("distance"),
                     )
                     .join(EmbeddingRecord, EmbeddingRecord.chunk_id == DocumentChunk.id)
+                    .join(Document, Document.id == DocumentChunk.document_id)
                     .where(
                         EmbeddingRecord.project_id == project_id,
                         EmbeddingRecord.owner_id == owner_id,
+                        Document.processing_status == "parsed",
                     )
-                    .order_by("distance")
-                    .limit(top_k)
                 )
+                if category_filter:
+                    stmt = stmt.where(Document.category == category_filter)
+                stmt = stmt.order_by("distance").limit(top_k)
                 result = await db.execute(stmt)
                 hits = [
                     {
                         "chunk_id": chunk.id,
+                        "document_id": doc.id,
+                        "filename": doc.filename,
+                        "category": doc.category,
                         "source_reference": chunk.source_reference,
                         "content": chunk.content[:400],
                         "score": round(1.0 - float(distance), 4),
                     }
-                    for chunk, distance in result.all()
+                    for chunk, doc, distance in result.all()
                 ]
                 if hits:
                     return hits
             except Exception as exc:
                 logger.warning("pgvector similarity query failed (%s); using keyword fallback.", exc)
             return await self._keyword_fallback(
-                db, project_id=project_id, owner_id=owner_id, top_k=top_k
+                db,
+                project_id=project_id,
+                owner_id=owner_id,
+                top_k=top_k,
+                category_filter=category_filter,
             )
 
         # SQLite unit test fallback: still strictly scoped by project_id + owner_id
         stmt = (
-            select(DocumentChunk, EmbeddingRecord)
+            select(DocumentChunk, EmbeddingRecord, Document)
             .join(EmbeddingRecord, EmbeddingRecord.chunk_id == DocumentChunk.id)
+            .join(Document, Document.id == DocumentChunk.document_id)
             .where(
                 EmbeddingRecord.project_id == project_id,
                 EmbeddingRecord.owner_id == owner_id,
             )
         )
+        if category_filter:
+            stmt = stmt.where(Document.category == category_filter)
         rows = (await db.execute(stmt)).all()
         scored = [
             {
                 "chunk_id": chunk.id,
+                "document_id": doc.id,
+                "filename": doc.filename,
+                "category": doc.category,
                 "source_reference": chunk.source_reference,
                 "content": chunk.content[:400],
                 "score": round(_cosine_similarity(query_vec, emb.vector), 4),
             }
-            for chunk, emb in rows
+            for chunk, emb, doc in rows
         ]
         scored.sort(key=lambda x: x["score"], reverse=True)
         return scored[:top_k]

@@ -68,15 +68,22 @@ class ImageProcessor(DocumentProcessor):
             text = self.ocr_provider.extract_text(file_path.read_bytes(), filename)
             return ParsedDocumentResult(
                 parser_used="pillow+ocr",
-                support_level="full",
-                processing_status="parsed",
+                support_level="full" if text else "partial",
+                processing_status="parsed" if text else "ocr_required",
                 extracted_text=text,
                 chunks=(
-                    [DocumentChunkPayload(source_reference=filename, content=text)]
+                    [DocumentChunkPayload(source_reference=f"{filename}#ocr", content=text)]
                     if text
                     else []
                 ),
-                metadata={"width": width, "height": height, "format": img_format, "mode": mode},
+                metadata={
+                    "width": width,
+                    "height": height,
+                    "format": img_format,
+                    "mode": mode,
+                    "ocr_used": True,
+                },
+                warnings=["Text extracted via OCR; verify dimensions before CAD generation."],
             )
 
         return ParsedDocumentResult(

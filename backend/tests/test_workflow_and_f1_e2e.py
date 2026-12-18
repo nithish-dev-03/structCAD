@@ -293,3 +293,32 @@ async def test_f1_footing_end_to_end_workflow_cad_bbs_and_approval(test_client):
     assert del_ok.status_code == 204
     jobs_after = (await test_client.get(f"/api/v1/projects/{pid}/jobs", headers=headers)).json()
     assert jobs_after == []
+
+    # Step 10: New unverified record causes next job to pause at waiting_for_review, then cancel succeeds
+    await test_client.post(
+        f"/api/v1/projects/{pid}/extractions",
+        headers=headers,
+        json={
+            "member_id": "F2",
+            "member_type": "isolated_footing",
+            "field_name": "width",
+            "field_value": "1200",
+            "unit": "mm",
+        },
+    )
+    proc2 = await test_client.post(
+        f"/api/v1/projects/{pid}/process",
+        headers=headers,
+        json={"task_type": "footing_reinforcement_detail"},
+    )
+    assert proc2.status_code == 202
+    job2_id = proc2.json()["id"]
+    cancel_res = await test_client.post(f"/api/v1/jobs/{job2_id}/cancel", headers=headers)
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["status"] == "cancelled"
+    res_after_cancel = await test_client.post(
+        f"/api/v1/jobs/{job2_id}/resume",
+        headers=headers,
+        json={"action": "continue"},
+    )
+    assert res_after_cancel.status_code == 409

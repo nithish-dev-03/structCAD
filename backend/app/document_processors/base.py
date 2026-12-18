@@ -1,3 +1,6 @@
+import shutil
+import subprocess
+import tempfile
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Literal
@@ -55,6 +58,33 @@ class UnavailableOCRProvider(OCRProvider):
 
     def extract_text(self, image_bytes: bytes, source_label: str) -> str:
         return ""
+
+
+class TesseractOCRProvider(OCRProvider):
+    """Modular OCR provider backed by system tesseract binary when installed."""
+
+    def __init__(self) -> None:
+        self._bin = shutil.which("tesseract")
+
+    def is_available(self) -> bool:
+        return bool(self._bin)
+
+    def extract_text(self, image_bytes: bytes, source_label: str) -> str:
+        if not self._bin or not image_bytes:
+            return ""
+        with tempfile.NamedTemporaryFile(suffix=".png") as tmp:
+            tmp.write(image_bytes)
+            tmp.flush()
+            proc = subprocess.run(
+                [self._bin, tmp.name, "stdout", "--psm", "6"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return ""
+            return proc.stdout.strip()
 
 
 class DocumentProcessor(ABC):

@@ -2,7 +2,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, StateGraph
+from langgraph.types import Command, interrupt
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -93,6 +95,9 @@ def _append_log(state: WorkflowState, stage: str, message: str, level: str = "in
     return logs
 
 
+_WORKFLOW_CHECKPOINTER = InMemorySaver()
+
+
 class StructuralWorkflowRunner:
     """Modular LangGraph workflow orchestrating parsing, AI extraction, retrieval, validation, and HITL."""
 
@@ -133,9 +138,9 @@ class StructuralWorkflowRunner:
                 "cad_ready": "cad_ready",
             },
         )
-        graph.add_edge("human_review_gate", END)
+        graph.add_edge("human_review_gate", "deterministic_validation")
         graph.add_edge("cad_ready", END)
-        return graph.compile()
+        return graph.compile(checkpointer=_WORKFLOW_CHECKPOINTER)
 
     async def _persist_checkpoint(
         self,
@@ -153,6 +158,8 @@ class StructuralWorkflowRunner:
         job = await self.db.get(ProcessingJob, state["job_id"])
         if job is None:
             raise RuntimeError("Processing job was deleted while workflow was running.")
+        if job.status == "cancelled":
+            raise RuntimeError("Processing job was cancelled by engineer.")
         job.current_stage = node_name
         job.progress_percent = progress
         job.logs = state.get("logs", [])
@@ -450,14 +457,40 @@ class StructuralWorkflowRunner:
         job = await self.db.get(ProcessingJob, state["job_id"])
         if job:
             job.result_summary = self._build_state_result_summary(state)
-        next_state = {
+        paused_state = {
             **state,
             "requires_human_action": True,
             "stage": "human_review_gate",
             "logs": logs,
         }
-        await self._persist_checkpoint(next_state, "human_review_gate", 92, interrupted=True)
-        return next_state
+        await self._persist_checkpoint(paused_state, "human_review_gate", 92, interrupted=True)
+
+        resume_payload = interrupt(
+            {
+                "job_id": state["job_id"],
+                "validation_status": state.get("validation_status"),
+                "missing_count": state.get("missing_count", 0),
+                "conflict_count": state.get("conflict_count", 0),
+            }
+        )
+        action = (
+            resume_payload.get("action", "continue")
+            if isinstance(resume_payload, dict)
+            else "continue"
+        )
+        notes = (
+            resume_payload.get("notes") if isinstance(resume_payload, dict) else None
+        )
+        resumed_logs = _append_log(
+            paused_state,
+            "resume",
+            f"Resumed by engineer (action={action}, notes={notes or 'none'}). Re-evaluating validation.",
+        )
+        return {
+            **paused_state,
+            "human_action": action,
+            "logs": resumed_logs,
+        }
 
     async def _node_cad_ready(self, state: WorkflowState) -> WorkflowState:
         logs = _append_log(
@@ -486,6 +519,7 @@ class StructuralWorkflowRunner:
 
     async def run(self, *, job_id: str, project_id: str, owner_id: str, task_type: str, document_ids: list[str] | None = None) -> ProcessingJob:
         compiled = self.build_graph()
+        config = {"configurable": {"thread_id": f"job-{job_id}"}}
         initial_state: WorkflowState = {
             "job_id": job_id,
             "project_id": project_id,
@@ -494,14 +528,27 @@ class StructuralWorkflowRunner:
             "document_ids": document_ids or [],
             "logs": [],
         }
-        await compiled.ainvoke(initial_state)
+        await compiled.ainvoke(initial_state, config=config)
         await self.db.commit()
         job = await self.db.get(ProcessingJob, job_id)
         assert job is not None
         return job
 
     async def resume(self, *, job: ProcessingJob, action: str, notes: str | None = None) -> ProcessingJob:
-        """Resume an interrupted workflow job after user supplies missing data or verifies records."""
+        """Resume an interrupted workflow job from LangGraph checkpoint or durable DB state."""
+        compiled = self.build_graph()
+        config = {"configurable": {"thread_id": f"job-{job.id}"}}
+        state_snap = await compiled.aget_state(config)
+        if state_snap and state_snap.next:
+            await compiled.ainvoke(
+                Command(resume={"action": action, "notes": notes}),
+                config=config,
+            )
+            await self.db.commit()
+            await self.db.refresh(job)
+            return job
+
+        # Durable DB fallback when process restarted since original interrupt
         summary = await run_deterministic_validation(
             self.db,
             project_id=job.project_id,

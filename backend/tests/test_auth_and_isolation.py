@@ -78,3 +78,30 @@ async def test_strict_user_isolation(test_client):
         kwargs = {"json": {"name": "Hacked"}} if method == "PATCH" else {}
         res = await test_client.request(method, url, headers=headers_b, **kwargs)
         assert res.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_role_cannot_approve_review(test_client):
+    from app.core.security import create_access_token
+    from app.db.session import get_session_factory
+    from app.models.user import User
+
+    session_factory = get_session_factory()
+    async with session_factory() as db:
+        viewer = User(
+            email="viewer@struct.io",
+            hashed_password="x",
+            full_name="Viewer Only",
+            role="viewer",
+            is_active=True,
+        )
+        db.add(viewer)
+        await db.commit()
+        token = create_access_token(viewer.id, extra={"role": viewer.role})
+
+    res = await test_client.post(
+        "/api/v1/reviews/nonexistent-id/approve",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"comments": "Trying to approve as viewer"},
+    )
+    assert res.status_code == 403

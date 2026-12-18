@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -69,6 +71,23 @@ async def start_processing(
 ):
     """Queue and run the LangGraph multi-stage document processing & validation workflow."""
     await ProjectRepository.get_owned(db, project_id, current_user.id)
+
+    active_job = await db.scalar(
+        select(ProcessingJob).where(
+            ProcessingJob.project_id == project_id,
+            ProcessingJob.owner_id == current_user.id,
+            ProcessingJob.task_type == payload.task_type,
+            ProcessingJob.status.in_(["queued", "processing"]),
+        )
+    )
+    if active_job:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"An active workflow ({active_job.id[:8]}) is already running for "
+                f"task '{payload.task_type}'."
+            ),
+        )
 
     job = ProcessingJob(
         project_id=project_id,
@@ -179,10 +198,50 @@ async def resume_job(
     )
     if not job:
         raise HTTPException(status_code=404, detail="Processing job not found.")
+    if job.status in {"cancelled", "completed"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot resume job in '{job.status}' state.",
+        )
 
     runner = StructuralWorkflowRunner(db)
     resumed = await runner.resume(job=job, action=payload.action, notes=payload.notes)
     return ProcessingJobRead.model_validate(resumed)
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=ProcessingJobRead)
+async def cancel_job(
+    job_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Cancel an active or waiting_for_review workflow job."""
+    job = await db.scalar(
+        select(ProcessingJob).where(
+            ProcessingJob.id == job_id,
+            ProcessingJob.owner_id == current_user.id,
+        )
+    )
+    if not job:
+        raise HTTPException(status_code=404, detail="Processing job not found.")
+    if job.status == "completed":
+        raise HTTPException(status_code=409, detail="Completed workflow cannot be cancelled.")
+
+    job.status = "cancelled"
+    job.requires_human_action = False
+    logs = list(job.logs or [])
+    logs.append(
+        {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "stage": "cancel",
+            "level": "warning",
+            "message": "Workflow cancelled by engineer.",
+        }
+    )
+    job.logs = logs
+    await db.commit()
+    await db.refresh(job)
+    return ProcessingJobRead.model_validate(job)
 
 
 @router.delete("/jobs/{job_id}", status_code=204)

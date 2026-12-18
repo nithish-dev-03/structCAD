@@ -46,7 +46,13 @@ class PDFProcessor(DocumentProcessor):
         warnings: list[str] = []
         status = "parsed"
         support_level = "full"
-        if scanned_pages and not self.ocr_provider.is_available():
+        ocr_pages: list[int] = []
+        if scanned_pages and self.ocr_provider.is_available():
+            ocr_pages = list(scanned_pages)
+            warnings.append(
+                f"Pages {ocr_pages} were extracted via OCR and must be verified by an engineer."
+            )
+        elif scanned_pages and not self.ocr_provider.is_available():
             warnings.append(
                 f"Pages {scanned_pages} appear scanned/image-based and OCR provider is not configured."
             )
@@ -58,7 +64,7 @@ class PDFProcessor(DocumentProcessor):
                 support_level = "partial"
 
         return ParsedDocumentResult(
-            parser_used="pymupdf",
+            parser_used="pymupdf+ocr" if ocr_pages else "pymupdf",
             support_level=support_level,
             processing_status=status,
             extracted_text="\n\n".join(pages_text),
@@ -66,6 +72,8 @@ class PDFProcessor(DocumentProcessor):
             metadata={
                 "page_count": page_count,
                 "scanned_pages": scanned_pages,
+                "ocr_pages": ocr_pages,
+                "ocr_used": bool(ocr_pages),
                 "pdf_metadata": {k: str(v) for k, v in pdf_meta.items() if v},
             },
             warnings=warnings,

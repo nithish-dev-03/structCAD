@@ -3,8 +3,10 @@ import type {
   BBSRow,
   DashboardSummary,
   DocumentItem,
+  DxfPreviewPayload,
   ExtractedRecord,
   GeneratedDrawing,
+  MemberEligibilityResponse,
   ProcessingJob,
   Project,
   ReviewRecord,
@@ -138,6 +140,9 @@ export const workflowService = {
   deleteJob: (jobId: string) =>
     apiRequest<void>(`/jobs/${jobId}`, { method: "DELETE" }),
 
+  cancelJob: (jobId: string) =>
+    apiRequest<ProcessingJob>(`/jobs/${jobId}/cancel`, { method: "POST" }),
+
   validateProject: (projectId: string, task_type: string) =>
     apiRequest<ValidationSummary>(`/projects/${projectId}/validate`, {
       method: "POST",
@@ -171,6 +176,14 @@ export const cadService = {
 
   getDrawing: (generationId: string) =>
     apiRequest<GeneratedDrawing>(`/generation/${generationId}`),
+
+  getPreview: (generationId: string) =>
+    apiRequest<DxfPreviewPayload>(`/generation/${generationId}/preview`),
+
+  getMemberEligibility: (projectId: string, memberId: string, drawingType: string) =>
+    apiRequest<MemberEligibilityResponse>(
+      `/projects/${projectId}/members/${encodeURIComponent(memberId)}/eligibility?drawing_type=${encodeURIComponent(drawingType)}`
+    ),
 
   downloadDxf: (generationId: string, filename: string) =>
     downloadWithAuth(`/generation/${generationId}/download`, filename),

@@ -289,4 +289,61 @@ describe("Frontend Foundation & Core Workflows", () => {
       );
     });
   });
+
+  it("renders CAD eligibility blocking notice and DXF preview viewer", async () => {
+    vi.spyOn(apiClient, "apiRequest").mockImplementation(async (path: string) => {
+      if (path.includes("/extractions")) return [];
+      if (path.includes("/eligibility")) {
+        return {
+          eligible: false,
+          status: "NEEDS_REVIEW",
+          member_id: "F1",
+          drawing_type: "footing_reinforcement_detail",
+          reasons: ["Unverified / review-pending fields: clear_cover"],
+          missing_fields: [],
+          unverified_fields: [],
+          conflicts: [],
+          failed_rules: [],
+          source_documents: [],
+        };
+      }
+      if (path.includes("/generations")) {
+        return [
+          {
+            id: "gen-preview-1",
+            project_id: "proj-1",
+            member_id: "F1",
+            drawing_type: "footing_reinforcement_detail",
+            file_format: "dxf",
+            file_name: "F1_footing_reinforcement_detail.dxf",
+            units: "mm",
+            approval_status: "pending_review",
+            ir_payload: {},
+            validation_report: { valid: true },
+            created_at: "2026-12-17T10:00:00Z",
+          },
+        ];
+      }
+      if (path.includes("/preview")) {
+        return {
+          dxf_version: "AC1024",
+          insunits: 4,
+          layers: [{ name: "S-CONC-OUTLINE", color: "#e2e8f0" }],
+          bounds: { min_x: 0, min_y: 0, max_x: 1500, max_y: 1500 },
+          primitives: [
+            { type: "line", layer: "S-CONC-OUTLINE", color: "#e2e8f0", x1: 0, y1: 0, x2: 1500, y2: 0 },
+          ],
+          unsupported_entities: [],
+        };
+      }
+      return [];
+    });
+
+    renderWithProviders(<CadGenerationPage />);
+    expect(await screen.findByText(/unverified \/ review-pending fields: clear_cover/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /generate dxf output/i })).toBeDisabled();
+
+    await userEvent.click(screen.getByRole("button", { name: /preview dxf/i }));
+    expect(await screen.findByText(/1 renderable primitives/i)).toBeInTheDocument();
+  });
 });

@@ -1,12 +1,13 @@
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user
+from app.cad_generation.validator import extract_dxf_preview_payload
 from app.core.config import get_settings
 from app.core.security import safe_resolve_path
 from app.db.session import get_db
@@ -17,13 +18,46 @@ from app.schemas.engineering import (
     BBSRowRead,
     GenerateCadRequest,
     GeneratedDrawingRead,
+    MemberEligibilityResponse,
     ReviewActionRequest,
     ReviewRecordRead,
 )
 from app.services.audit_service import record_audit_log
 from app.services.cad_service import CadOrchestrationService
+from app.validation.rules import check_member_cad_eligibility
 
 router = APIRouter(tags=["CAD Generation, BBS & Review"])
+
+
+@router.get("/projects/{project_id}/members/{member_id}/eligibility", response_model=MemberEligibilityResponse)
+async def get_member_cad_eligibility(
+    project_id: str,
+    member_id: str,
+    drawing_type: str = Query(default="footing_reinforcement_detail"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Evaluate strict backend CAD generation eligibility for a member and drawing type."""
+    await ProjectRepository.get_owned(db, project_id, current_user.id)
+    res = await check_member_cad_eligibility(
+        db,
+        project_id=project_id,
+        owner_id=current_user.id,
+        member_id=member_id,
+        drawing_type=drawing_type,
+    )
+    return MemberEligibilityResponse(
+        eligible=res["eligible"],
+        status=res["status"],
+        member_id=res["member_id"],
+        drawing_type=res["drawing_type"],
+        reasons=res["reasons"],
+        missing_fields=res["missing_fields"],
+        unverified_fields=res["unverified_fields"],
+        conflicts=res["conflicts"],
+        failed_rules=res["failed_rules"],
+        source_documents=res["source_documents"],
+    )
 
 
 @router.post("/projects/{project_id}/generate", response_model=GeneratedDrawingRead, status_code=201)
@@ -103,6 +137,29 @@ async def download_generated_dxf(
     )
 
 
+@router.get("/generation/{generation_id}/preview")
+async def preview_generated_dxf(
+    generation_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return renderable vector primitives, layers, and entity notices for browser DXF preview."""
+    drawing = await db.scalar(
+        select(GeneratedDrawing).where(
+            GeneratedDrawing.id == generation_id,
+            GeneratedDrawing.owner_id == current_user.id,
+        )
+    )
+    if not drawing:
+        raise HTTPException(status_code=404, detail="Generated drawing not found.")
+
+    settings = get_settings()
+    file_path = safe_resolve_path(settings.generated_path, Path(drawing.storage_key).name)
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Generated DXF file missing from storage.")
+    return extract_dxf_preview_payload(file_path)
+
+
 @router.get("/projects/{project_id}/bbs", response_model=list[BBSRowRead])
 async def list_project_bbs(
     project_id: str,
@@ -151,6 +208,11 @@ async def _finalize_review(
     new_status: str,
     comments: str,
 ) -> ReviewRecord:
+    if user.role not in {"engineer", "lead_engineer", "admin"}:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated user role is not authorized to approve or reject engineering outputs.",
+        )
     review = await db.scalar(
         select(ReviewRecord).where(
             ReviewRecord.id == review_id,

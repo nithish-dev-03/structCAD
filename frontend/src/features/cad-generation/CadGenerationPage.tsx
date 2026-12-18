@@ -1,6 +1,7 @@
 import React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Compass, Download, ShieldAlert, Cpu } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import { Compass, Download, ShieldAlert, Cpu, Eye, CheckCircle2 } from "lucide-react";
 import { toast } from "sonner";
 import { cadService, documentService } from "@/services/projectService";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -10,11 +11,13 @@ import { Label } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { EmptyState, LoadingPanel, PageHeader } from "@/components/common/EmptyState";
 import { StatusBadge } from "@/components/common/StatusBadge";
+import { DxfPreviewViewer } from "@/components/common/DxfPreviewViewer";
 import type { GeneratedDrawing } from "@/types/api";
 
 export function CadGenerationPage() {
   const activeProjectId = useWorkspaceStore((s) => s.activeProjectId);
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
 
   const [memberId, setMemberId] = React.useState("F1");
   const [drawingType, setDrawingType] = React.useState("footing_reinforcement_detail");
@@ -22,6 +25,7 @@ export function CadGenerationPage() {
   const [layerStandard, setLayerStandard] = React.useState("AIA_STRUCTURAL");
   const [scale, setScale] = React.useState("1:25");
   const [selectedDrawing, setSelectedDrawing] = React.useState<GeneratedDrawing | null>(null);
+  const [inspectTab, setInspectTab] = React.useState<"preview" | "ir" | "bbs">("preview");
 
   const { data: extractions = [] } = useQuery({
     queryKey: ["extractions", activeProjectId],
@@ -33,6 +37,24 @@ export function CadGenerationPage() {
     queryKey: ["generations", activeProjectId],
     queryFn: () => cadService.listProjectDrawings(activeProjectId!),
     enabled: Boolean(activeProjectId),
+  });
+
+  const { data: bbsRows = [] } = useQuery({
+    queryKey: ["bbs", activeProjectId],
+    queryFn: () => cadService.listBbs(activeProjectId!),
+    enabled: Boolean(activeProjectId),
+  });
+
+  const { data: eligibility } = useQuery({
+    queryKey: ["cad-eligibility", activeProjectId, memberId, drawingType],
+    queryFn: () => cadService.getMemberEligibility(activeProjectId!, memberId, drawingType),
+    enabled: Boolean(activeProjectId && memberId),
+  });
+
+  const { data: previewData, isLoading: previewLoading } = useQuery({
+    queryKey: ["dxf-preview", selectedDrawing?.id],
+    queryFn: () => cadService.getPreview(selectedDrawing!.id),
+    enabled: Boolean(selectedDrawing && inspectTab === "preview"),
   });
 
   const availableMembers = React.useMemo(() => {
@@ -55,7 +77,9 @@ export function CadGenerationPage() {
       queryClient.invalidateQueries({ queryKey: ["generations", activeProjectId] });
       queryClient.invalidateQueries({ queryKey: ["reviews", activeProjectId] });
       queryClient.invalidateQueries({ queryKey: ["bbs", activeProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["cad-eligibility", activeProjectId] });
       setSelectedDrawing(created);
+      setInspectTab("preview");
       toast.success("DXF drawing generated and queued for engineer approval");
     },
     onError: (err) => {
@@ -73,6 +97,13 @@ export function CadGenerationPage() {
     );
   }
 
+  const hasExplicitEligibility = Boolean(
+    eligibility && typeof eligibility === "object" && "status" in eligibility
+  );
+  const memberBbs = selectedDrawing
+    ? bbsRows.filter((b) => b.member_id.toUpperCase() === selectedDrawing.member_id.toUpperCase())
+    : [];
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -80,12 +111,73 @@ export function CadGenerationPage() {
         description="Generates independently verifiable DXF drawings from validated structured IR. Generated outputs remain pending_review until approved by an engineer."
       />
 
+      {hasExplicitEligibility && eligibility && (
+        <Card
+          className={
+            eligibility.eligible
+              ? "border-emerald-200 dark:border-emerald-900"
+              : "border-amber-200 dark:border-amber-900"
+          }
+        >
+          <CardHeader className="pb-2 flex flex-row items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {eligibility.eligible ? (
+                <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+              ) : (
+                <ShieldAlert className="h-4 w-4 text-amber-600" />
+              )}
+              <CardTitle className="text-sm">
+                CAD Eligibility Gate — Member {eligibility.member_id} (
+                {eligibility.drawing_type.replace(/_/g, " ")})
+              </CardTitle>
+            </div>
+            <StatusBadge status={eligibility.status} />
+          </CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            {eligibility.eligible ? (
+              <p className="text-emerald-800 dark:text-emerald-300">
+                All mandatory inputs are verified and deterministic rules passed. Ready to generate DXF
+                {eligibility.source_documents.length > 0
+                  ? ` (sources: ${eligibility.source_documents.join(", ")})`
+                  : ""}.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                <ul className="list-disc space-y-0.5 pl-4 text-amber-900 dark:text-amber-200">
+                  {eligibility.reasons.map((reason, idx) => (
+                    <li key={idx}>{reason}</li>
+                  ))}
+                </ul>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => navigate("/validation")}
+                  >
+                    Supply / Validate in Completeness
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => navigate("/analysis")}
+                  >
+                    Verify Records in Document Analysis
+                  </Button>
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
       <div className="grid gap-6 lg:grid-cols-3">
         <Card className="lg:col-span-1">
           <CardHeader>
             <CardTitle>Generation Configuration</CardTitle>
             <CardDescription>
-              Native DXF generation via modular geometry & layer engine. AutoCAD .NET plugin port ready for future integration.
+              Native DXF generation via modular geometry &amp; layer engine. AutoCAD .NET plugin port ready for future integration.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -170,7 +262,10 @@ export function CadGenerationPage() {
             <Button
               className="w-full"
               onClick={() => generateMutation.mutate()}
-              disabled={generateMutation.isPending}
+              disabled={
+                generateMutation.isPending ||
+                (hasExplicitEligibility && eligibility?.eligible === false)
+              }
             >
               <Cpu className="h-4 w-4" />
               {generateMutation.isPending ? "Generating DXF..." : "Generate DXF Output"}
@@ -182,7 +277,7 @@ export function CadGenerationPage() {
           <CardHeader>
             <CardTitle>Generated CAD Drawings</CardTitle>
             <CardDescription>
-              Inspect validated Intermediate Representation (IR), DXF entity verification report, and download files.
+              Preview DXF geometry with layer toggles, inspect validated Intermediate Representation (IR), review linked BBS, and download files.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -208,11 +303,25 @@ export function CadGenerationPage() {
                         Member {d.member_id} • {d.drawing_type.replace(/_/g, " ")} • Units: {d.units}
                       </div>
                     </div>
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2">
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => setSelectedDrawing(d)}
+                        onClick={() => {
+                          setSelectedDrawing(d);
+                          setInspectTab("preview");
+                        }}
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        Preview DXF
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setSelectedDrawing(d);
+                          setInspectTab("ir");
+                        }}
                       >
                         Inspect IR
                       </Button>
@@ -230,25 +339,91 @@ export function CadGenerationPage() {
             )}
 
             {selectedDrawing && (
-              <div className="space-y-2 border-t pt-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold">
-                    CAD Intermediate Representation & Verification Report ({selectedDrawing.file_name})
-                  </span>
+              <div className="space-y-3 border-t pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant={inspectTab === "preview" ? "default" : "outline"}
+                      onClick={() => setInspectTab("preview")}
+                    >
+                      DXF Preview
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={inspectTab === "ir" ? "default" : "outline"}
+                      onClick={() => setInspectTab("ir")}
+                    >
+                      IR &amp; Report
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={inspectTab === "bbs" ? "default" : "outline"}
+                      onClick={() => setInspectTab("bbs")}
+                    >
+                      Linked BBS ({memberBbs.length})
+                    </Button>
+                  </div>
                   <Button size="sm" variant="ghost" onClick={() => setSelectedDrawing(null)}>
                     Close
                   </Button>
                 </div>
-                <pre className="max-h-72 overflow-auto rounded-md bg-muted p-3 font-mono text-xs">
-                  {JSON.stringify(
-                    {
-                      ir_payload: selectedDrawing.ir_payload,
-                      validation_report: selectedDrawing.validation_report,
-                    },
-                    null,
-                    2
-                  )}
-                </pre>
+
+                {inspectTab === "preview" ? (
+                  previewLoading ? (
+                    <LoadingPanel label="Rendering DXF preview..." />
+                  ) : previewData && "primitives" in previewData ? (
+                    <DxfPreviewViewer preview={previewData} filename={selectedDrawing.file_name} />
+                  ) : (
+                    <p className="py-4 text-center text-xs text-muted-foreground">
+                      DXF preview unavailable. Download the file to inspect in AutoCAD or QCAD.
+                    </p>
+                  )
+                ) : inspectTab === "bbs" ? (
+                  memberBbs.length === 0 ? (
+                    <p className="py-4 text-center text-xs text-muted-foreground">
+                      No linked BBS rows recorded for {selectedDrawing.member_id}.
+                    </p>
+                  ) : (
+                    <div className="overflow-auto rounded-md border">
+                      <table className="w-full text-xs">
+                        <thead className="bg-muted/40 text-left">
+                          <tr>
+                            <th className="p-2">Bar Mark</th>
+                            <th className="p-2">Dia</th>
+                            <th className="p-2">Qty</th>
+                            <th className="p-2">Cut Length</th>
+                            <th className="p-2">Shape</th>
+                            <th className="p-2">Weight</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y font-mono">
+                          {memberBbs.map((row) => (
+                            <tr key={row.id}>
+                              <td className="p-2">{row.bar_mark}</td>
+                              <td className="p-2">T{row.bar_diameter_mm}</td>
+                              <td className="p-2">{row.quantity}</td>
+                              <td className="p-2">{row.cut_length_mm} mm</td>
+                              <td className="p-2">{row.shape_code}</td>
+                              <td className="p-2">{row.total_weight_kg.toFixed(2)} kg</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )
+                ) : (
+                  <pre className="max-h-72 overflow-auto rounded-md bg-muted p-3 font-mono text-xs">
+                    {JSON.stringify(
+                      {
+                        ir_payload: selectedDrawing.ir_payload,
+                        validation_report: selectedDrawing.validation_report,
+                      },
+                      null,
+                      2
+                    )}
+                  </pre>
+                )}
               </div>
             )}
           </CardContent>

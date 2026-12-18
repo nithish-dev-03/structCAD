@@ -3,6 +3,7 @@ import { Badge, type BadgeProps } from "@/components/ui/badge";
 const STATUS_VARIANTS: Record<string, BadgeProps["variant"]> = {
   complete: "success",
   "ready for generation": "success",
+  cad_ready: "success",
   approved: "success",
   completed: "success",
   passed: "success",
@@ -12,6 +13,7 @@ const STATUS_VARIANTS: Record<string, BadgeProps["variant"]> = {
   full: "success",
 
   "needs review": "warning",
+  needs_review: "warning",
   waiting_for_review: "warning",
   pending_review: "warning",
   pending: "warning",
@@ -29,7 +31,9 @@ const STATUS_VARIANTS: Record<string, BadgeProps["variant"]> = {
   inferred: "warning",
 
   "conflicting data": "danger",
+  conflicting_data: "danger",
   "generation blocked": "danger",
+  generation_blocked: "danger",
   conflicting: "danger",
   conflict: "danger",
   failed: "danger",

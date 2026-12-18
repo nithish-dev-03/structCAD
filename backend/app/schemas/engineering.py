@@ -124,6 +124,25 @@ class GenerateCadRequest(BaseModel):
     scale: str = Field(default="1:25", max_length=16)
 
 
+class MemberEligibilityResponse(BaseModel):
+    eligible: bool
+    status: Literal[
+        "INCOMPLETE",
+        "NEEDS_REVIEW",
+        "CONFLICTING_DATA",
+        "GENERATION_BLOCKED",
+        "CAD_READY",
+    ]
+    member_id: str
+    drawing_type: str
+    reasons: list[str]
+    missing_fields: list[dict[str, Any]]
+    unverified_fields: list[dict[str, Any]]
+    conflicts: list[dict[str, Any]]
+    failed_rules: list[dict[str, Any]]
+    source_documents: list[str]
+
+
 class GeneratedDrawingRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
