@@ -1,0 +1,50 @@
+import os
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, inspect
+
+from app.core.config import get_settings
+
+
+def test_alembic_upgrade_head_creates_all_tables(tmp_path: Path):
+    db_file = tmp_path / "alembic_test.db"
+    os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_file}"
+    get_settings.cache_clear()
+
+    backend_dir = Path(__file__).resolve().parent.parent
+    alembic_cfg = Config(str(backend_dir / "alembic.ini"))
+    alembic_cfg.set_main_option("script_location", str(backend_dir / "migrations"))
+
+    command.upgrade(alembic_cfg, "head")
+
+    sync_engine = create_engine(f"sqlite:///{db_file}")
+    inspector = inspect(sync_engine)
+    tables = set(inspector.get_table_names())
+    sync_engine.dispose()
+
+    expected = {
+        "users",
+        "refresh_tokens",
+        "password_reset_tokens",
+        "projects",
+        "documents",
+        "document_versions",
+        "document_chunks",
+        "embeddings",
+        "extracted_records",
+        "structural_members",
+        "reinforcement_records",
+        "schedules",
+        "validation_results",
+        "missing_information",
+        "processing_jobs",
+        "workflow_checkpoints",
+        "generated_drawings",
+        "generated_schedules",
+        "review_records",
+        "audit_logs",
+    }
+    assert expected.issubset(tables)
+    get_settings.cache_clear()

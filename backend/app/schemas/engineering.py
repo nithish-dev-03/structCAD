@@ -1,0 +1,188 @@
+from datetime import datetime
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ExtractedRecordCreate(BaseModel):
+    member_id: str = Field(min_length=1, max_length=64)
+    member_type: str = Field(min_length=1, max_length=64)
+    field_name: str = Field(min_length=1, max_length=128)
+    field_value: Optional[str] = None
+    unit: Optional[str] = Field(default=None, max_length=32)
+    notes: Optional[str] = None
+
+
+class ExtractedRecordUpdate(BaseModel):
+    field_value: Optional[str] = None
+    unit: Optional[str] = Field(default=None, max_length=32)
+    verification_status: Optional[
+        Literal["unverified", "verified", "conflicting", "rejected", "user_provided"]
+    ] = None
+    notes: Optional[str] = None
+
+
+class ExtractedRecordRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    project_id: str
+    document_id: Optional[str]
+    member_id: Optional[str]
+    member_type: Optional[str]
+    field_name: str
+    field_value: Optional[str]
+    unit: Optional[str]
+    source_reference: Optional[str]
+    original_text: Optional[str]
+    extraction_method: str
+    confidence: Optional[float]
+    verification_status: str
+    is_inferred: bool
+    notes: Optional[str]
+    created_at: datetime
+
+
+class MissingInformationRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    project_id: str
+    task_type: str
+    member_id: Optional[str]
+    field_name: str
+    severity: str
+    description: str
+    is_resolved: bool
+    resolution_source: Optional[str]
+    created_at: datetime
+
+
+class ValidationResultRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    project_id: str
+    task_type: str
+    member_id: Optional[str]
+    rule_code: str
+    status: str
+    message: str
+    details: Optional[dict[str, Any]]
+    created_at: datetime
+
+
+class ValidationRequest(BaseModel):
+    task_type: str = Field(default="footing_reinforcement_detail", max_length=64)
+
+
+class ValidationSummary(BaseModel):
+    project_id: str
+    task_type: str
+    overall_status: str
+    available_inputs: list[str]
+    required_inputs: list[str]
+    missing_items: list[MissingInformationRead]
+    validation_results: list[ValidationResultRead]
+    conflict_count: int
+    unverified_count: int
+
+
+class ProcessRequest(BaseModel):
+    task_type: str = Field(default="footing_reinforcement_detail", max_length=64)
+    document_ids: Optional[list[str]] = None
+
+
+class ResumeJobRequest(BaseModel):
+    action: str = Field(default="continue", max_length=64)
+    notes: Optional[str] = None
+
+
+class ProcessingJobRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    project_id: str
+    job_type: str
+    task_type: str
+    status: str
+    current_stage: str
+    progress_percent: int
+    logs: list[dict[str, Any]]
+    result_summary: Optional[dict[str, Any]]
+    error_message: Optional[str]
+    requires_human_action: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class GenerateCadRequest(BaseModel):
+    member_id: str = Field(min_length=1, max_length=64)
+    drawing_type: str = Field(default="footing_reinforcement_detail", max_length=64)
+    units: Literal["mm", "m", "in"] = "mm"
+    layer_standard: str = Field(default="AIA_STRUCTURAL", max_length=64)
+    scale: str = Field(default="1:25", max_length=16)
+
+
+class GeneratedDrawingRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    project_id: str
+    member_id: str
+    drawing_type: str
+    file_format: str
+    file_name: str
+    units: str
+    approval_status: str
+    ir_payload: dict[str, Any]
+    validation_report: Optional[dict[str, Any]]
+    created_at: datetime
+
+
+class BBSRowRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    project_id: str
+    member_id: str
+    bar_mark: str
+    bar_diameter_mm: float
+    quantity: int
+    cut_length_mm: float
+    shape_code: str
+    bending_dimensions: dict[str, Any]
+    total_length_m: float
+    total_weight_kg: float
+    approval_status: str
+    source_reference: Optional[str]
+
+
+class ReviewActionRequest(BaseModel):
+    comments: str = Field(default="", max_length=2000)
+
+
+class ReviewRecordRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    project_id: str
+    target_type: str
+    target_id: str
+    status: str
+    reviewer_id: Optional[str]
+    comments: Optional[str]
+    snapshot_data: Optional[dict[str, Any]]
+    created_at: datetime
+    reviewed_at: Optional[datetime]
+
+
+class SystemConfigStatus(BaseModel):
+    app_name: str
+    environment: str
+    ai_configured: bool
+    model_name: Optional[str]
+    embedding_model_name: Optional[str]
+    database_status: str
+    pgvector_enabled: bool
+    max_upload_size_mb: int

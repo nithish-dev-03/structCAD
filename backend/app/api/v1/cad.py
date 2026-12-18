@@ -1,0 +1,230 @@
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_current_user
+from app.core.config import get_settings
+from app.core.security import safe_resolve_path
+from app.db.session import get_db
+from app.models.user import User
+from app.models.workflow import GeneratedDrawing, GeneratedSchedule, ReviewRecord
+from app.repositories.project_repo import ProjectRepository
+from app.schemas.engineering import (
+    BBSRowRead,
+    GenerateCadRequest,
+    GeneratedDrawingRead,
+    ReviewActionRequest,
+    ReviewRecordRead,
+)
+from app.services.audit_service import record_audit_log
+from app.services.cad_service import CadOrchestrationService
+
+router = APIRouter(tags=["CAD Generation, BBS & Review"])
+
+
+@router.post("/projects/{project_id}/generate", response_model=GeneratedDrawingRead, status_code=201)
+async def generate_cad(
+    project_id: str,
+    payload: GenerateCadRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Generate a verifiable DXF CAD drawing and BBS rows from validated project data."""
+    drawing = await CadOrchestrationService.generate_for_member(
+        db, project_id=project_id, owner_id=current_user.id, request=payload
+    )
+    return GeneratedDrawingRead.model_validate(drawing)
+
+
+@router.get("/projects/{project_id}/generations", response_model=list[GeneratedDrawingRead])
+async def list_project_generations(
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await ProjectRepository.get_owned(db, project_id, current_user.id)
+    rows = (
+        await db.scalars(
+            select(GeneratedDrawing)
+            .where(
+                GeneratedDrawing.project_id == project_id,
+                GeneratedDrawing.owner_id == current_user.id,
+            )
+            .order_by(GeneratedDrawing.created_at.desc())
+        )
+    ).all()
+    return [GeneratedDrawingRead.model_validate(r) for r in rows]
+
+
+@router.get("/generation/{generation_id}", response_model=GeneratedDrawingRead)
+async def get_generation(
+    generation_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    drawing = await db.scalar(
+        select(GeneratedDrawing).where(
+            GeneratedDrawing.id == generation_id,
+            GeneratedDrawing.owner_id == current_user.id,
+        )
+    )
+    if not drawing:
+        raise HTTPException(status_code=404, detail="Generated drawing not found.")
+    return GeneratedDrawingRead.model_validate(drawing)
+
+
+@router.get("/generation/{generation_id}/download")
+async def download_generated_dxf(
+    generation_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    drawing = await db.scalar(
+        select(GeneratedDrawing).where(
+            GeneratedDrawing.id == generation_id,
+            GeneratedDrawing.owner_id == current_user.id,
+        )
+    )
+    if not drawing:
+        raise HTTPException(status_code=404, detail="Generated drawing not found.")
+
+    settings = get_settings()
+    file_path = safe_resolve_path(settings.generated_path, Path(drawing.storage_key).name)
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Generated DXF file missing from storage.")
+    return FileResponse(
+        path=str(file_path),
+        filename=drawing.file_name,
+        media_type="application/dxf",
+    )
+
+
+@router.get("/projects/{project_id}/bbs", response_model=list[BBSRowRead])
+async def list_project_bbs(
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await ProjectRepository.get_owned(db, project_id, current_user.id)
+    rows = (
+        await db.scalars(
+            select(GeneratedSchedule)
+            .where(
+                GeneratedSchedule.project_id == project_id,
+                GeneratedSchedule.owner_id == current_user.id,
+            )
+            .order_by(GeneratedSchedule.bar_mark.asc())
+        )
+    ).all()
+    return [BBSRowRead.model_validate(r) for r in rows]
+
+
+@router.get("/projects/{project_id}/reviews", response_model=list[ReviewRecordRead])
+async def list_project_reviews(
+    project_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await ProjectRepository.get_owned(db, project_id, current_user.id)
+    rows = (
+        await db.scalars(
+            select(ReviewRecord)
+            .where(
+                ReviewRecord.project_id == project_id,
+                ReviewRecord.owner_id == current_user.id,
+            )
+            .order_by(ReviewRecord.created_at.desc())
+        )
+    ).all()
+    return [ReviewRecordRead.model_validate(r) for r in rows]
+
+
+async def _finalize_review(
+    db: AsyncSession,
+    *,
+    review_id: str,
+    user: User,
+    new_status: str,
+    comments: str,
+) -> ReviewRecord:
+    review = await db.scalar(
+        select(ReviewRecord).where(
+            ReviewRecord.id == review_id,
+            ReviewRecord.owner_id == user.id,
+        )
+    )
+    if not review:
+        raise HTTPException(status_code=404, detail="Review record not found.")
+
+    review.status = new_status
+    review.reviewer_id = user.id
+    review.comments = comments
+    review.reviewed_at = datetime.now(timezone.utc)
+
+    if review.target_type == "generated_drawing":
+        drawing = await db.get(GeneratedDrawing, review.target_id)
+        if drawing and drawing.owner_id == user.id:
+            drawing.approval_status = new_status
+            schedules = (
+                await db.scalars(
+                    select(GeneratedSchedule).where(
+                        GeneratedSchedule.drawing_id == drawing.id,
+                        GeneratedSchedule.owner_id == user.id,
+                    )
+                )
+            ).all()
+            for row in schedules:
+                row.approval_status = new_status
+
+    await record_audit_log(
+        db,
+        user_id=user.id,
+        project_id=review.project_id,
+        action=f"REVIEW_{new_status.upper()}",
+        resource_type="review_record",
+        resource_id=review.id,
+        details=comments or f"Engineer marked review as {new_status}",
+    )
+    await db.commit()
+    await db.refresh(review)
+    return review
+
+
+@router.post("/reviews/{review_id}/approve", response_model=ReviewRecordRead)
+async def approve_review(
+    review_id: str,
+    payload: ReviewActionRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Approve a generated drawing and linked BBS schedule after engineer verification."""
+    review = await _finalize_review(
+        db,
+        review_id=review_id,
+        user=current_user,
+        new_status="approved",
+        comments=payload.comments,
+    )
+    return ReviewRecordRead.model_validate(review)
+
+
+@router.post("/reviews/{review_id}/reject", response_model=ReviewRecordRead)
+async def reject_review(
+    review_id: str,
+    payload: ReviewActionRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Reject a generated drawing or schedule with engineer comments."""
+    review = await _finalize_review(
+        db,
+        review_id=review_id,
+        user=current_user,
+        new_status="rejected",
+        comments=payload.comments,
+    )
+    return ReviewRecordRead.model_validate(review)

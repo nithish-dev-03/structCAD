@@ -1,0 +1,139 @@
+from typing import Optional
+
+from sqlalchemy import JSON, Boolean, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base, TimestampMixin, new_uuid
+
+
+class ExtractedRecord(Base, TimestampMixin):
+    __tablename__ = "extracted_records"
+    __table_args__ = (Index("ix_extracted_project_owner", "project_id", "owner_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    owner_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True
+    )
+    member_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    member_type: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    field_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    field_value: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    unit: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    source_reference: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    original_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    extraction_method: Mapped[str] = mapped_column(
+        String(64), default="deterministic_parser", nullable=False
+    )
+    confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    verification_status: Mapped[str] = mapped_column(
+        String(32), default="unverified", nullable=False
+    )
+    is_inferred: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class StructuralMember(Base, TimestampMixin):
+    __tablename__ = "structural_members"
+    __table_args__ = (Index("ix_members_project_owner", "project_id", "owner_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    owner_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    member_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    member_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    concrete_grade: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    steel_grade: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    units: Mapped[str] = mapped_column(String(16), default="mm", nullable=False)
+    dimensions_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    approval_status: Mapped[str] = mapped_column(
+        String(32), default="pending_review", nullable=False
+    )
+
+
+class ReinforcementRecord(Base, TimestampMixin):
+    __tablename__ = "reinforcement_records"
+    __table_args__ = (Index("ix_reinf_project_owner", "project_id", "owner_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    owner_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    member_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    layer_position: Mapped[str] = mapped_column(String(64), nullable=False)
+    bar_mark: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    bar_diameter_mm: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    spacing_mm: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    quantity: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    source_reference: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    verification_status: Mapped[str] = mapped_column(
+        String(32), default="unverified", nullable=False
+    )
+
+
+class Schedule(Base, TimestampMixin):
+    __tablename__ = "schedules"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    owner_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True
+    )
+    schedule_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    rows_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+
+
+class ValidationResult(Base, TimestampMixin):
+    __tablename__ = "validation_results"
+    __table_args__ = (Index("ix_validation_project_owner", "project_id", "owner_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    owner_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    task_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    member_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    rule_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    details: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+
+
+class MissingInformation(Base, TimestampMixin):
+    __tablename__ = "missing_information"
+    __table_args__ = (Index("ix_missing_project_owner", "project_id", "owner_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    owner_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    task_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    member_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    field_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    severity: Mapped[str] = mapped_column(String(32), default="critical", nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    is_resolved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    resolution_source: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)

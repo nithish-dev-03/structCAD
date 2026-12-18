@@ -1,0 +1,265 @@
+export type UserRole = "engineer" | "lead_engineer" | "admin";
+
+export interface User {
+  id: string;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface AuthTokens {
+  access_token: string;
+  refresh_token: string;
+  token_type: string;
+}
+
+export interface AuthResponse {
+  user: User;
+  tokens: AuthTokens;
+}
+
+export interface Project {
+  id: string;
+  owner_id: string;
+  name: string;
+  code: string;
+  client_name: string | null;
+  design_standard: string;
+  default_units: "mm" | "m" | "in" | "ft";
+  description: string | null;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  document_count?: number;
+  generation_count?: number;
+}
+
+export type DocumentCategory =
+  | "architectural_drawing"
+  | "structural_drawing"
+  | "reinforcement_drawing"
+  | "foundation_drawing"
+  | "beam_column_detail"
+  | "bar_bending_schedule"
+  | "reinforcement_schedule"
+  | "spreadsheet"
+  | "specification"
+  | "reference_cad"
+  | "other"
+  | "unclassified";
+
+export type ProcessingStatus =
+  | "uploaded"
+  | "queued"
+  | "processing"
+  | "parsed"
+  | "partial_support"
+  | "ocr_required"
+  | "failed";
+
+export interface DocumentItem {
+  id: string;
+  project_id: string;
+  filename: string;
+  file_extension: string;
+  mime_type: string;
+  file_size_bytes: number;
+  category: DocumentCategory;
+  processing_status: ProcessingStatus;
+  parser_used: string | null;
+  support_level: "full" | "partial" | "unsupported";
+  error_message: string | null;
+  metadata_json: Record<string, unknown> | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ProvenanceMethod =
+  | "deterministic_parser"
+  | "ai_structured_extraction"
+  | "user_provided"
+  | "inferred";
+
+export interface ExtractedRecord {
+  id: string;
+  project_id: string;
+  document_id: string | null;
+  member_id: string | null;
+  member_type: string | null;
+  field_name: string;
+  field_value: string | null;
+  unit: string | null;
+  source_reference: string | null;
+  original_text: string | null;
+  extraction_method: ProvenanceMethod;
+  confidence: number | null;
+  verification_status: "unverified" | "verified" | "conflicting" | "rejected" | "user_provided";
+  is_inferred: boolean;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface MissingInformationItem {
+  id: string;
+  project_id: string;
+  task_type: string;
+  member_id: string | null;
+  field_name: string;
+  severity: "critical" | "warning" | "info";
+  description: string;
+  is_resolved: boolean;
+  resolution_source: string | null;
+  created_at: string;
+}
+
+export interface ValidationResultItem {
+  id: string;
+  project_id: string;
+  task_type: string;
+  member_id: string | null;
+  rule_code: string;
+  status: "passed" | "failed" | "warning" | "conflict";
+  message: string;
+  details: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export type CompletenessStatus =
+  | "Complete"
+  | "Incomplete"
+  | "Needs Review"
+  | "Conflicting Data"
+  | "Ready for Generation"
+  | "Generation Blocked";
+
+export interface ValidationSummary {
+  project_id: string;
+  task_type: string;
+  overall_status: CompletenessStatus;
+  available_inputs: string[];
+  required_inputs: string[];
+  missing_items: MissingInformationItem[];
+  validation_results: ValidationResultItem[];
+  conflict_count: number;
+  unverified_count: number;
+}
+
+export type JobStatus =
+  | "queued"
+  | "processing"
+  | "waiting_for_review"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface AIDocumentInsight {
+  document_id?: string;
+  filename: string;
+  detected_document_type?: string;
+  drawing_number?: string | null;
+  revision?: string | null;
+  summary?: string | null;
+  annotations?: string[];
+  missing_fields?: string[];
+  extracted_count?: number;
+}
+
+export interface WorkflowResultSummary {
+  validation_status?: string;
+  missing_count?: number;
+  conflict_count?: number;
+  unverified_count?: number;
+  retrieved_references_count?: number;
+  ai_summary_message?: string;
+  ai_insights?: AIDocumentInsight[];
+  [key: string]: unknown;
+}
+
+export interface ProcessingJob {
+  id: string;
+  project_id: string;
+  job_type: string;
+  task_type: string;
+  status: JobStatus;
+  current_stage: string;
+  progress_percent: number;
+  logs: Array<{ timestamp: string; stage: string; level: string; message: string }>;
+  result_summary: WorkflowResultSummary | null;
+  error_message: string | null;
+  requires_human_action: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GeneratedDrawing {
+  id: string;
+  project_id: string;
+  member_id: string;
+  drawing_type: string;
+  file_format: string;
+  file_name: string;
+  units: string;
+  approval_status: "pending_review" | "approved" | "rejected";
+  ir_payload: Record<string, unknown>;
+  validation_report: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface BBSRow {
+  id: string;
+  project_id: string;
+  member_id: string;
+  bar_mark: string;
+  bar_diameter_mm: number;
+  quantity: number;
+  cut_length_mm: number;
+  shape_code: string;
+  bending_dimensions: Record<string, number>;
+  total_length_m: number;
+  total_weight_kg: number;
+  approval_status: string;
+  source_reference: string | null;
+}
+
+export interface ReviewRecord {
+  id: string;
+  project_id: string;
+  target_type: string;
+  target_id: string;
+  status: "pending" | "approved" | "rejected";
+  reviewer_id: string | null;
+  comments: string | null;
+  snapshot_data: Record<string, unknown> | null;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
+export interface DashboardSummary {
+  total_projects: number;
+  total_documents: number;
+  active_jobs: number;
+  completed_generations: number;
+  pending_reviews: number;
+  recent_activity: Array<{
+    id: string;
+    action: string;
+    resource_type: string;
+    details: string;
+    created_at: string;
+  }>;
+  job_status_breakdown: Array<{ status: string; count: number }>;
+  project_document_stats: Array<{ project_name: string; documents: number; generations: number }>;
+}
+
+export interface SystemConfigStatus {
+  app_name: string;
+  environment: string;
+  ai_configured: boolean;
+  model_name: string | null;
+  embedding_model_name: string | null;
+  database_status: string;
+  pgvector_enabled: boolean;
+  max_upload_size_mb: number;
+}
