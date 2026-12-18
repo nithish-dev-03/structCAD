@@ -1,23 +1,27 @@
 from pathlib import Path
+from typing import Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_document_classifier_dep, get_ocr_provider_dep
 from app.core.config import get_settings
 from app.core.security import safe_resolve_path
 from app.db.session import get_db
+from app.document_processors.base import OCRProvider
+from app.document_processors.classifier import DocumentClassifier
 from app.models.engineering import ExtractedRecord
 from app.models.user import User
 from app.repositories.project_repo import ProjectRepository
 from app.schemas.engineering import (
+    BulkExtractionStatusUpdate,
     ExtractedRecordCreate,
     ExtractedRecordRead,
     ExtractedRecordUpdate,
 )
-from app.schemas.project import DocumentRead
+from app.schemas.project import DocumentCategoryLiteral, DocumentRead, DocumentUpdate
 from app.services.audit_service import record_audit_log
 from app.services.document_service import DocumentService
 
@@ -28,12 +32,21 @@ router = APIRouter(tags=["Documents & Extraction"])
 async def upload_documents(
     project_id: str,
     files: list[UploadFile] = File(...),
+    category: Optional[DocumentCategoryLiteral] = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    ocr_provider: OCRProvider = Depends(get_ocr_provider_dep),
+    document_classifier: DocumentClassifier = Depends(get_document_classifier_dep),
 ):
     """Upload one or more engineering documents, validate signatures, and run deterministic parsers."""
     docs = await DocumentService.upload_and_parse(
-        db, project_id=project_id, owner_id=current_user.id, files=files
+        db,
+        project_id=project_id,
+        owner_id=current_user.id,
+        files=files,
+        ocr_provider=ocr_provider,
+        document_classifier=document_classifier,
+        category_override=category,
     )
     return [DocumentRead.model_validate(d) for d in docs]
 
@@ -60,14 +73,36 @@ async def get_document(
     return DocumentRead.model_validate(doc)
 
 
+@router.patch("/documents/{document_id}", response_model=DocumentRead)
+async def update_document(
+    document_id: str,
+    payload: DocumentUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    doc = await DocumentService.update_category(
+        db,
+        document_id=document_id,
+        owner_id=current_user.id,
+        category=payload.category,
+    )
+    return DocumentRead.model_validate(doc)
+
+
 @router.post("/documents/{document_id}/retry", response_model=DocumentRead)
 async def retry_document(
     document_id: str,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    ocr_provider: OCRProvider = Depends(get_ocr_provider_dep),
+    document_classifier: DocumentClassifier = Depends(get_document_classifier_dep),
 ):
     doc = await DocumentService.retry_parse(
-        db, document_id=document_id, owner_id=current_user.id
+        db,
+        document_id=document_id,
+        owner_id=current_user.id,
+        ocr_provider=ocr_provider,
+        document_classifier=document_classifier,
     )
     return DocumentRead.model_validate(doc)
 
@@ -197,3 +232,42 @@ async def update_extraction_record(
     await db.commit()
     await db.refresh(record)
     return ExtractedRecordRead.model_validate(record)
+
+
+@router.patch("/projects/{project_id}/extractions/bulk")
+async def bulk_update_extraction_records(
+    project_id: str,
+    payload: BulkExtractionStatusUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Bulk-update verification_status for selected project extraction records with audit logging."""
+    await ProjectRepository.get_owned(db, project_id, current_user.id)
+
+    values_to_set: dict[str, object] = {"verification_status": payload.verification_status}
+    if payload.notes is not None:
+        values_to_set["notes"] = payload.notes
+
+    res = await db.execute(
+        update(ExtractedRecord)
+        .where(
+            ExtractedRecord.project_id == project_id,
+            ExtractedRecord.owner_id == current_user.id,
+            ExtractedRecord.id.in_(payload.record_ids),
+        )
+        .values(**values_to_set)
+    )
+    updated_count = int(res.rowcount or 0)
+    await record_audit_log(
+        db,
+        user_id=current_user.id,
+        project_id=project_id,
+        action="EXTRACTION_BULK_REVIEWED",
+        resource_type="extracted_record",
+        details=f"Updated {updated_count} record(s) to verification_status={payload.verification_status}",
+    )
+    await db.commit()
+    return {
+        "updated_count": updated_count,
+        "verification_status": payload.verification_status,
+    }

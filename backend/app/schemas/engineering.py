@@ -22,6 +22,14 @@ class ExtractedRecordUpdate(BaseModel):
     notes: Optional[str] = None
 
 
+class BulkExtractionStatusUpdate(BaseModel):
+    record_ids: list[str] = Field(min_length=1, max_length=5000)
+    verification_status: Literal[
+        "unverified", "verified", "conflicting", "rejected", "user_provided"
+    ]
+    notes: Optional[str] = None
+
+
 class ExtractedRecordRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

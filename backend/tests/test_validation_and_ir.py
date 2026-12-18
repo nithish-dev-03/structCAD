@@ -305,3 +305,71 @@ async def test_beam_and_column_cad_generation_with_varying_bars_and_preview(test
     assert len(prev["primitives"]) > 10
     assert any(p["type"] == "circle" for p in prev["primitives"])
     assert len(prev["layers"]) >= 5
+
+
+@pytest.mark.asyncio
+async def test_bulk_extraction_verify_and_conflict_endpoints(test_client):
+    _, tokens = await register_and_login(test_client, "bulk@struct.io", "Bulk PE")
+    _, other_tokens = await register_and_login(test_client, "bulk_other@struct.io", "Other PE")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+    other_headers = {"Authorization": f"Bearer {other_tokens['access_token']}"}
+
+    pid = (
+        await test_client.post(
+            "/api/v1/projects",
+            headers=headers,
+            json={"name": "Bulk Review", "code": "BULK-01"},
+        )
+    ).json()["id"]
+
+    rec_ids = []
+    for fname, val in [("width", "1500"), ("length", "1500"), ("thickness", "400")]:
+        r = (
+            await test_client.post(
+                f"/api/v1/projects/{pid}/extractions",
+                headers=headers,
+                json={
+                    "member_id": "F1",
+                    "member_type": "isolated_footing",
+                    "field_name": fname,
+                    "field_value": val,
+                    "unit": "mm",
+                },
+            )
+        ).json()
+        rec_ids.append(r["id"])
+
+    # Cross-user bulk update is blocked
+    forbidden = await test_client.patch(
+        f"/api/v1/projects/{pid}/extractions/bulk",
+        headers=other_headers,
+        json={"record_ids": rec_ids, "verification_status": "verified"},
+    )
+    assert forbidden.status_code == 404
+
+    # Bulk verify first two, bulk conflict third
+    res_verify = await test_client.patch(
+        f"/api/v1/projects/{pid}/extractions/bulk",
+        headers=headers,
+        json={"record_ids": rec_ids[:2], "verification_status": "verified"},
+    )
+    assert res_verify.status_code == 200
+    assert res_verify.json()["updated_count"] == 2
+
+    res_conf = await test_client.patch(
+        f"/api/v1/projects/{pid}/extractions/bulk",
+        headers=headers,
+        json={"record_ids": rec_ids[2:], "verification_status": "conflicting"},
+    )
+    assert res_conf.status_code == 200
+    assert res_conf.json()["updated_count"] == 1
+
+    all_recs = {
+        r["id"]: r
+        for r in (
+            await test_client.get(f"/api/v1/projects/{pid}/extractions", headers=headers)
+        ).json()
+    }
+    assert all_recs[rec_ids[0]]["verification_status"] == "verified"
+    assert all_recs[rec_ids[1]]["verification_status"] == "verified"
+    assert all_recs[rec_ids[2]]["verification_status"] == "conflicting"

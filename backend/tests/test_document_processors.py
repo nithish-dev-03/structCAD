@@ -129,3 +129,168 @@ async def test_document_upload_validation_and_processors(test_client):
         and "F1_schedule.xlsx!FootingSchedule" in (r["source_reference"] or "")
         for r in records
     )
+
+
+def test_image_processor_gemini_vision_ocr_and_fallback(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.document_processors.base import GeminiVisionOCRProvider
+    from app.document_processors.docx_image_processor import ImageProcessor
+
+    img_path = tmp_path / "footing_sketch.png"
+    img_path.write_bytes(_make_png_bytes())
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaSyMockUnitKey123")
+    monkeypatch.setenv("GOOGLE_MODEL", "gemini-mock-vision")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+
+    class _MockVisionModel:
+        def invoke(self, messages):
+            assert len(messages) == 1
+            return SimpleNamespace(content="FOOTING F1 1500 x 1500 x 400 mm\nT12 @ 150 mm c/c")
+
+    monkeypatch.setattr(
+        "app.integrations.google_genai.client.get_gemini_chat_model",
+        lambda settings=None: _MockVisionModel(),
+    )
+
+    proc = ImageProcessor(ocr_provider=GeminiVisionOCRProvider())
+    res = proc.process(img_path, "footing_sketch.png")
+    assert res.processing_status == "parsed"
+    assert res.support_level == "full"
+    assert res.parser_used == "pillow+ocr"
+    assert res.metadata["ocr_used"] is True
+    assert "FOOTING F1 1500 x 1500 x 400 mm" in res.extracted_text
+    assert len(res.chunks) == 1
+    assert any("verify dimensions" in w.lower() for w in res.warnings)
+
+    class _FailingVisionModel:
+        def invoke(self, messages):
+            raise RuntimeError("503 UNAVAILABLE")
+
+    monkeypatch.setattr(
+        "app.integrations.google_genai.client.get_gemini_chat_model",
+        lambda settings=None: _FailingVisionModel(),
+    )
+    fallback_res = proc.process(img_path, "footing_sketch.png")
+    assert fallback_res.processing_status == "ocr_required"
+    assert fallback_res.support_level == "partial"
+    assert fallback_res.metadata["ocr_used"] is False
+    assert fallback_res.chunks == []
+    get_settings.cache_clear()
+
+
+async def test_document_category_override_and_patch_preserves_across_retry(test_client):
+    _, tokens = await register_and_login(test_client, "cat1@struct.io")
+    _, other_tokens = await register_and_login(test_client, "cat2@struct.io")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+    other_headers = {"Authorization": f"Bearer {other_tokens['access_token']}"}
+
+    proj = (
+        await test_client.post(
+            "/api/v1/projects",
+            headers=headers,
+            json={"name": "Category Override Suite", "code": "CAT-01"},
+        )
+    ).json()
+    pid = proj["id"]
+
+    # Upload with explicit category form field overriding auto-detection
+    up_res = await test_client.post(
+        f"/api/v1/projects/{pid}/documents",
+        headers=headers,
+        data={"category": "architectural_drawing"},
+        files=[("files", ("Gemini_Generated_Image.png", _make_png_bytes(), "image/png"))],
+    )
+    assert up_res.status_code == 201, up_res.text
+    doc = up_res.json()[0]
+    assert doc["category"] == "architectural_drawing"
+
+    # Change category via PATCH and confirm retry preserves the manual override
+    patch_res = await test_client.patch(
+        f"/api/v1/documents/{doc['id']}",
+        headers=headers,
+        json={"category": "structural_drawing"},
+    )
+    assert patch_res.status_code == 200, patch_res.text
+    assert patch_res.json()["category"] == "structural_drawing"
+    assert patch_res.json()["metadata_json"]["category_override"] is True
+
+    # Cross-user PATCH must be blocked
+    forbidden_patch = await test_client.patch(
+        f"/api/v1/documents/{doc['id']}",
+        headers=other_headers,
+        json={"category": "other"},
+    )
+    assert forbidden_patch.status_code in (403, 404)
+
+    # Retry parsing keeps the manual override instead of reverting to "other"
+    retry_res = await test_client.post(f"/api/v1/documents/{doc['id']}/retry", headers=headers)
+    assert retry_res.status_code == 200, retry_res.text
+    assert retry_res.json()["category"] == "structural_drawing"
+
+
+def test_gemini_ai_document_classifier_and_fallback(tmp_path, monkeypatch):
+    from app.document_processors.base import ParsedDocumentResult
+    from app.document_processors.classifier import (
+        AIDocumentClassification,
+        GeminiDocumentClassifier,
+    )
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaSyMockUnitKey123")
+    monkeypatch.setenv("GOOGLE_MODEL", "gemini-mock-classifier")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+
+    img_path = tmp_path / "Gemini_Generated_Image.png"
+    img_path.write_bytes(_make_png_bytes())
+    parsed_arch = ParsedDocumentResult(
+        parser_used="pillow+ocr",
+        support_level="full",
+        processing_status="parsed",
+        extracted_text="GROUND FLOOR LAYOUT LIVING ROOM KITCHEN BEDROOM 4500 x 3600",
+        metadata={"width": 64, "height": 64, "ocr_used": True},
+    )
+
+    class _MockStructuredModel:
+        def invoke(self, messages):
+            assert len(messages) == 1
+            return AIDocumentClassification(
+                category="architectural_drawing",
+                confidence=0.96,
+                reason="Shows ground floor room layout and dimensions.",
+            )
+
+    class _MockChatModel:
+        def with_structured_output(self, schema):
+            assert schema is AIDocumentClassification
+            return _MockStructuredModel()
+
+    monkeypatch.setattr(
+        "app.integrations.google_genai.client.get_gemini_chat_model",
+        lambda settings=None: _MockChatModel(),
+    )
+
+    classifier = GeminiDocumentClassifier()
+    cat, meta = classifier.classify(img_path, "Gemini_Generated_Image.png", parsed_arch)
+    assert cat == "architectural_drawing"
+    assert meta["classification_source"] == "ai_gemini"
+    assert meta["classification_confidence"] == 0.96
+    assert "room layout" in meta["classification_reason"].lower()
+
+    # Failure falls back cleanly to deterministic heuristic without raising
+    class _FailingChatModel:
+        def with_structured_output(self, schema):
+            raise RuntimeError("503 UNAVAILABLE")
+
+    monkeypatch.setattr(
+        "app.integrations.google_genai.client.get_gemini_chat_model",
+        lambda settings=None: _FailingChatModel(),
+    )
+    fb_cat, fb_meta = classifier.classify(img_path, "Gemini_Generated_Image.png", parsed_arch)
+    assert fb_cat == "other"
+    assert fb_meta["classification_source"] == "deterministic_fallback"
+    get_settings.cache_clear()

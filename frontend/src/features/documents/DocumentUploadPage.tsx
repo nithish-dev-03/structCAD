@@ -47,6 +47,21 @@ const ALLOWED_EXTENSIONS = [
 const ACCEPT_ATTR = ALLOWED_EXTENSIONS.flatMap((ext) => [ext, ext.toUpperCase()]).join(",");
 const MAX_SIZE_BYTES = 100 * 1024 * 1024;
 
+const DOCUMENT_CATEGORY_OPTIONS: { value: DocumentCategory; label: string }[] = [
+  { value: "architectural_drawing", label: "Architectural Drawing" },
+  { value: "structural_drawing", label: "Structural Drawing" },
+  { value: "foundation_drawing", label: "Foundation Drawing" },
+  { value: "beam_column_detail", label: "Beam / Column Detail" },
+  { value: "reinforcement_drawing", label: "Reinforcement Drawing" },
+  { value: "reinforcement_schedule", label: "Reinforcement Schedule" },
+  { value: "bar_bending_schedule", label: "Bar Bending Schedule (BBS)" },
+  { value: "spreadsheet", label: "Spreadsheet" },
+  { value: "reference_cad", label: "Reference CAD" },
+  { value: "specification", label: "Specification" },
+  { value: "other", label: "Other" },
+  { value: "unclassified", label: "Unclassified" },
+];
+
 type EngineeringTaskOption =
   | "footing_reinforcement_detail"
   | "beam_reinforcement_detail"
@@ -166,6 +181,7 @@ export function DocumentUploadPage() {
   const [rejectedNotice, setRejectedNotice] = React.useState<string[]>([]);
   const [previewDoc, setPreviewDoc] = React.useState<DocumentItem | null>(null);
   const [selectedTask, setSelectedTask] = React.useState<EngineeringTaskOption>("footing_reinforcement_detail");
+  const [uploadCategory, setUploadCategory] = React.useState<DocumentCategory | "">("");
   const [showTaskGuide, setShowTaskGuide] = React.useState(true);
   const [searchTerm, setSearchTerm] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<"all" | "parsed" | "attention">("all");
@@ -254,7 +270,7 @@ export function DocumentUploadPage() {
           currentName: file.name,
         });
         try {
-          const res = await documentService.upload(activeProjectId!, [file]);
+          const res = await documentService.upload(activeProjectId!, [file], uploadCategory);
           uploadedDocs.push(...res);
         } catch (err) {
           errors.push(`${file.name}: ${err instanceof Error ? err.message : "Upload failed"}`);
@@ -274,6 +290,7 @@ export function DocumentUploadPage() {
       queryClient.invalidateQueries({ queryKey: ["documents", activeProjectId] });
       queryClient.invalidateQueries({ queryKey: ["projects"] });
       setSelectedFiles([]);
+      setUploadCategory("");
 
       const parsedCount = uploadedDocs.filter((d) => d.processing_status === "parsed").length;
       const partialCount = uploadedDocs.filter((d) => d.processing_status === "partial_support").length;
@@ -344,6 +361,20 @@ export function DocumentUploadPage() {
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Retry failed");
+    },
+  });
+
+  const categoryMutation = useMutation({
+    mutationFn: ({ id, category }: { id: string; category: DocumentCategory }) =>
+      documentService.updateCategory(id, category),
+    onSuccess: (updated) => {
+      queryClient.invalidateQueries({ queryKey: ["documents", activeProjectId] });
+      toast.success(
+        `Category updated to ${updated.category.replace(/_/g, " ")} for ${updated.filename}`
+      );
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to update category");
     },
   });
 
@@ -582,7 +613,21 @@ export function DocumentUploadPage() {
                 <span className="text-xs font-semibold">
                   Queued for upload ({selectedFiles.length})
                 </span>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Select
+                    aria-label="Upload category override"
+                    className="h-8 w-52 text-xs"
+                    value={uploadCategory}
+                    disabled={uploadProgress.active}
+                    onChange={(e) => setUploadCategory(e.target.value as DocumentCategory | "")}
+                  >
+                    <option value="">Auto-detect (AI)</option>
+                    {DOCUMENT_CATEGORY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </Select>
                   {queuedDwgCount > 0 && (
                     <Button
                       size="sm"
@@ -806,8 +851,45 @@ export function DocumentUploadPage() {
                         </div>
                       )}
                     </TableCell>
-                    <TableCell className="text-xs capitalize">
-                      {doc.category.replace(/_/g, " ")}
+                    <TableCell className="text-xs">
+                      <div className="space-y-1">
+                        <Select
+                          aria-label={`Category for ${doc.filename}`}
+                          className="h-8 min-w-[175px] text-xs"
+                          value={doc.category}
+                          disabled={categoryMutation.isPending}
+                          onChange={(e) =>
+                            categoryMutation.mutate({
+                              id: doc.id,
+                              category: e.target.value as DocumentCategory,
+                            })
+                          }
+                        >
+                          {DOCUMENT_CATEGORY_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </Select>
+                        {typeof doc.metadata_json?.classification_source === "string" && (
+                          <div
+                            className="text-[10px] text-muted-foreground"
+                            title={
+                              typeof doc.metadata_json?.classification_reason === "string"
+                                ? doc.metadata_json.classification_reason
+                                : undefined
+                            }
+                          >
+                            {doc.metadata_json.classification_source === "ai_gemini"
+                              ? "AI classified"
+                              : doc.metadata_json.classification_source === "user_override"
+                                ? "Manual selection"
+                                : doc.metadata_json.classification_source === "deterministic_parser"
+                                  ? "Format detected"
+                                  : "Rule fallback"}
+                          </div>
+                        )}
+                      </div>
                     </TableCell>
                     <TableCell className="font-mono text-xs">
                       {formatBytes(doc.file_size_bytes)}

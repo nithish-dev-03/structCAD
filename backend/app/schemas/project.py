@@ -3,6 +3,21 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+DocumentCategoryLiteral = Literal[
+    "architectural_drawing",
+    "structural_drawing",
+    "reinforcement_drawing",
+    "foundation_drawing",
+    "beam_column_detail",
+    "bar_bending_schedule",
+    "reinforcement_schedule",
+    "spreadsheet",
+    "specification",
+    "reference_cad",
+    "other",
+    "unclassified",
+]
+
 
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=2, max_length=255)
@@ -58,6 +73,10 @@ class DocumentRead(BaseModel):
     metadata_json: Optional[dict[str, Any]]
     created_at: datetime
     updated_at: datetime
+
+
+class DocumentUpdate(BaseModel):
+    category: DocumentCategoryLiteral
 
 
 class DashboardSummary(BaseModel):

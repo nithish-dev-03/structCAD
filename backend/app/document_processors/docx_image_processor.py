@@ -81,9 +81,16 @@ class ImageProcessor(DocumentProcessor):
                     "height": height,
                     "format": img_format,
                     "mode": mode,
-                    "ocr_used": True,
+                    "ocr_used": bool(text),
+                    "ocr_attempted": True,
                 },
-                warnings=["Text extracted via OCR; verify dimensions before CAD generation."],
+                warnings=(
+                    ["Text extracted via OCR/Vision; verify dimensions and labels before CAD generation."]
+                    if text
+                    else [
+                        "OCR/Vision extraction was attempted but returned no readable text (or vision service was unavailable). Retry parsing or verify manually."
+                    ]
+                ),
             )
 
         return ParsedDocumentResult(

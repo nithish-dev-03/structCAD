@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
@@ -10,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.security import safe_resolve_path
+from app.document_processors.base import ParsedDocumentResult
+from app.document_processors.classifier import DocumentClassifier, GeminiDocumentClassifier
 from app.document_processors.registry import ProcessorRegistry
 from app.embeddings.vector_store import ProjectVectorStore
 from app.extraction.service import StructuralExtractor, get_default_extractor
@@ -107,10 +110,12 @@ class StructuralWorkflowRunner:
         *,
         extractor: StructuralExtractor | None = None,
         vector_store: ProjectVectorStore | None = None,
+        document_classifier: DocumentClassifier | None = None,
     ) -> None:
         self.db = db
         self.extractor = extractor or get_default_extractor()
         self.vector_store = vector_store or ProjectVectorStore()
+        self.document_classifier = document_classifier or GeminiDocumentClassifier()
         self.registry = ProcessorRegistry()
 
     def build_graph(self):
@@ -203,6 +208,7 @@ class StructuralWorkflowRunner:
         return next_state
 
     async def _node_classify_documents(self, state: WorkflowState) -> WorkflowState:
+        settings = get_settings()
         docs = (
             await self.db.scalars(
                 select(Document).where(
@@ -212,11 +218,48 @@ class StructuralWorkflowRunner:
                 )
             )
         ).all()
+        ai_reclassified: list[str] = []
+        for d in docs:
+            meta = dict(d.metadata_json or {})
+            if meta.get("category_override") or meta.get("classification_source") in {
+                "ai_gemini",
+                "deterministic_parser",
+                "user_override",
+            }:
+                continue
+            file_path: Path | None = None
+            try:
+                candidate_path = safe_resolve_path(settings.upload_path, Path(d.storage_key).name)
+                if candidate_path.exists():
+                    file_path = candidate_path
+            except ValueError:
+                file_path = None
+            parsed_stub = ParsedDocumentResult(
+                parser_used=d.parser_used or "cached",
+                support_level=d.support_level if d.support_level in {"full", "partial", "unsupported"} else "partial",
+                processing_status=(
+                    d.processing_status
+                    if d.processing_status in {"parsed", "partial_support", "ocr_required", "failed"}
+                    else "parsed"
+                ),
+                extracted_text=d.extracted_text or "",
+                metadata=meta,
+            )
+            new_cat, cls_meta = await asyncio.to_thread(
+                self.document_classifier.classify, file_path, d.filename, parsed_stub
+            )
+            if cls_meta.get("classification_source") == "ai_gemini":
+                d.category = new_cat
+                meta.update(cls_meta)
+                d.metadata_json = meta
+                ai_reclassified.append(f"{d.filename} -> {new_cat}")
+
         classified = [{"id": d.id, "filename": d.filename, "category": d.category} for d in docs]
+        extra = f" (AI classified: {'; '.join(ai_reclassified)})" if ai_reclassified else ""
         logs = _append_log(
             state,
             "classify_documents",
-            f"Verified document classifications: {', '.join(c['category'] for c in classified) or 'none'}.",
+            f"Verified document classifications: {', '.join(c['category'] for c in classified) or 'none'}.{extra}",
         )
         next_state = {**state, "classified_docs": classified, "stage": "classify_documents", "logs": logs}
         await self._persist_checkpoint(next_state, "classify_documents", 25)
@@ -241,13 +284,25 @@ class StructuralWorkflowRunner:
             file_path = safe_resolve_path(settings.upload_path, Path(doc.storage_key).name)
             if not file_path.exists():
                 continue
-            parsed, category = self.registry.process_file(file_path, doc.filename)
-            doc.category = category
+            parsed, _ = await asyncio.to_thread(
+                self.registry.process_file, file_path, doc.filename
+            )
+            prev_meta = dict(doc.metadata_json or {})
+            updated_meta = dict(parsed.metadata or {})
+            if prev_meta.get("category_override"):
+                updated_meta["category_override"] = True
+                updated_meta["classification_source"] = "user_override"
+            else:
+                new_cat, cls_meta = await asyncio.to_thread(
+                    self.document_classifier.classify, file_path, doc.filename, parsed
+                )
+                doc.category = new_cat
+                updated_meta.update(cls_meta)
             doc.parser_used = parsed.parser_used
             doc.support_level = parsed.support_level
             doc.processing_status = parsed.processing_status
             doc.extracted_text = parsed.extracted_text
-            doc.metadata_json = parsed.metadata
+            doc.metadata_json = updated_meta
             doc.error_message = "; ".join(parsed.warnings) if parsed.warnings else None
             parsed_count += 1
 

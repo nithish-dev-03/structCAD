@@ -4,8 +4,14 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_extractor_dep, get_vector_store_dep
+from app.api.deps import (
+    get_current_user,
+    get_document_classifier_dep,
+    get_extractor_dep,
+    get_vector_store_dep,
+)
 from app.db.session import get_db, get_session_factory
+from app.document_processors.classifier import DocumentClassifier
 from app.embeddings.vector_store import ProjectVectorStore
 from app.extraction.service import StructuralExtractor
 from app.models.engineering import MissingInformation, ValidationResult
@@ -37,11 +43,15 @@ async def _run_workflow_background(
     document_ids: list[str] | None,
     extractor: StructuralExtractor,
     vector_store: ProjectVectorStore,
+    document_classifier: DocumentClassifier,
 ) -> None:
     session_factory = get_session_factory()
     async with session_factory() as db:
         runner = StructuralWorkflowRunner(
-            db, extractor=extractor, vector_store=vector_store
+            db,
+            extractor=extractor,
+            vector_store=vector_store,
+            document_classifier=document_classifier,
         )
         try:
             await runner.run(
@@ -67,6 +77,7 @@ async def start_processing(
     current_user: User = Depends(get_current_user),
     extractor: StructuralExtractor = Depends(get_extractor_dep),
     vector_store: ProjectVectorStore = Depends(get_vector_store_dep),
+    document_classifier: DocumentClassifier = Depends(get_document_classifier_dep),
     db: AsyncSession = Depends(get_db),
 ):
     """Queue and run the LangGraph multi-stage document processing & validation workflow."""
@@ -122,6 +133,7 @@ async def start_processing(
         document_ids=payload.document_ids,
         extractor=extractor,
         vector_store=vector_store,
+        document_classifier=document_classifier,
     )
     return ProcessingJobRead.model_validate(job)
 
@@ -188,6 +200,9 @@ async def resume_job(
     job_id: str,
     payload: ResumeJobRequest,
     current_user: User = Depends(get_current_user),
+    extractor: StructuralExtractor = Depends(get_extractor_dep),
+    vector_store: ProjectVectorStore = Depends(get_vector_store_dep),
+    document_classifier: DocumentClassifier = Depends(get_document_classifier_dep),
     db: AsyncSession = Depends(get_db),
 ):
     job = await db.scalar(
@@ -204,7 +219,12 @@ async def resume_job(
             detail=f"Cannot resume job in '{job.status}' state.",
         )
 
-    runner = StructuralWorkflowRunner(db)
+    runner = StructuralWorkflowRunner(
+        db,
+        extractor=extractor,
+        vector_store=vector_store,
+        document_classifier=document_classifier,
+    )
     resumed = await runner.resume(job=job, action=payload.action, notes=payload.notes)
     return ProcessingJobRead.model_validate(resumed)
 

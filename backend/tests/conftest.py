@@ -4,10 +4,17 @@ from pathlib import Path
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
-from app.api.deps import get_extractor_dep, get_vector_store_dep
+from app.api.deps import (
+    get_document_classifier_dep,
+    get_extractor_dep,
+    get_ocr_provider_dep,
+    get_vector_store_dep,
+)
 from app.core.config import get_settings
 from app.db.base import Base
 from app.db.session import get_engine, reset_engine
+from app.document_processors.base import UnavailableOCRProvider
+from app.document_processors.classifier import HeuristicDocumentClassifier
 from app.embeddings.vector_store import ProjectVectorStore
 from app.extraction.service import DeterministicTextFallbackExtractor
 
@@ -52,6 +59,8 @@ async def test_client(tmp_path: Path):
     app.dependency_overrides[get_vector_store_dep] = lambda: ProjectVectorStore(
         provider=_NoOpMockEmbeddingProvider()
     )
+    app.dependency_overrides[get_ocr_provider_dep] = lambda: UnavailableOCRProvider()
+    app.dependency_overrides[get_document_classifier_dep] = lambda: HeuristicDocumentClassifier()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         yield client

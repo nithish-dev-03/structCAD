@@ -5,6 +5,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import decode_token
 from app.db.session import get_db
+from app.document_processors.base import CompositeOCRProvider, OCRProvider
+from app.document_processors.classifier import DocumentClassifier, GeminiDocumentClassifier
 from app.embeddings.vector_store import ProjectVectorStore
 from app.extraction.service import StructuralExtractor, get_default_extractor
 from app.models.user import User
@@ -47,4 +49,12 @@ def get_extractor_dep() -> StructuralExtractor:
 
 def get_vector_store_dep() -> ProjectVectorStore:
     return ProjectVectorStore()
+
+
+def get_ocr_provider_dep() -> OCRProvider:
+    return CompositeOCRProvider()
+
+
+def get_document_classifier_dep() -> DocumentClassifier:
+    return GeminiDocumentClassifier()
 

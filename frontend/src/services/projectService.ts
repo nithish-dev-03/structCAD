@@ -2,6 +2,7 @@ import { apiRequest, downloadWithAuth } from "@/lib/apiClient";
 import type {
   BBSRow,
   DashboardSummary,
+  DocumentCategory,
   DocumentItem,
   DxfPreviewPayload,
   ExtractedRecord,
@@ -59,14 +60,23 @@ export const documentService = {
   listByProject: (projectId: string) =>
     apiRequest<DocumentItem[]>(`/projects/${projectId}/documents`),
 
-  upload: (projectId: string, files: File[]) => {
+  upload: (projectId: string, files: File[], category?: DocumentCategory | "") => {
     const formData = new FormData();
     files.forEach((f) => formData.append("files", f));
+    if (category) {
+      formData.append("category", category);
+    }
     return apiRequest<DocumentItem[]>(`/projects/${projectId}/documents`, {
       method: "POST",
       body: formData,
     });
   },
+
+  updateCategory: (documentId: string, category: DocumentCategory) =>
+    apiRequest<DocumentItem>(`/documents/${documentId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ category }),
+    }),
 
   remove: (documentId: string) =>
     apiRequest<void>(`/documents/${documentId}`, { method: "DELETE" }),
@@ -114,6 +124,22 @@ export const documentService = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+
+  bulkUpdateExtraction: (
+    projectId: string,
+    payload: {
+      record_ids: string[];
+      verification_status: string;
+      notes?: string;
+    }
+  ) =>
+    apiRequest<{ updated_count: number; verification_status: string }>(
+      `/projects/${projectId}/extractions/bulk`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    ),
 };
 
 export const workflowService = {

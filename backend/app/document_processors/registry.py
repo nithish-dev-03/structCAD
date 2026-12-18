@@ -1,10 +1,10 @@
 from pathlib import Path
 
 from app.document_processors.base import (
+    CompositeOCRProvider,
     DocumentProcessor,
     OCRProvider,
     ParsedDocumentResult,
-    TesseractOCRProvider,
 )
 from app.document_processors.cad_processor import DWGProcessor, DXFProcessor
 from app.document_processors.classifier import classify_document
@@ -18,7 +18,7 @@ class ProcessorRegistry:
     """Maps validated file extensions to specialized document processors."""
 
     def __init__(self, ocr_provider: OCRProvider | None = None) -> None:
-        effective_ocr = ocr_provider or TesseractOCRProvider()
+        effective_ocr = ocr_provider or CompositeOCRProvider()
         self._processors: dict[str, DocumentProcessor] = {
             ".pdf": PDFProcessor(ocr_provider=effective_ocr),
             ".xlsx": ExcelProcessor(),

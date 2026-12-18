@@ -1,3 +1,6 @@
+import base64
+import io
+import logging
 import shutil
 import subprocess
 import tempfile
@@ -5,7 +8,10 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Literal
 
+from PIL import Image
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 
 class DocumentChunkPayload(BaseModel):
@@ -85,6 +91,110 @@ class TesseractOCRProvider(OCRProvider):
             if proc.returncode != 0:
                 return ""
             return proc.stdout.strip()
+
+
+class GeminiVisionOCRProvider(OCRProvider):
+    """Modular multimodal OCR provider using configured Google Gemini vision model.
+
+    Strictly transcribes visible text, dimensions, bar callouts, and schedules verbatim
+    without inventing missing or illegible engineering values.
+    """
+
+    @staticmethod
+    def _detect_mime_type(image_bytes: bytes, source_label: str) -> str:
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as img:
+                fmt = (img.format or "").upper()
+                if fmt == "PNG":
+                    return "image/png"
+                if fmt in {"JPEG", "JPG"}:
+                    return "image/jpeg"
+                if fmt == "WEBP":
+                    return "image/webp"
+        except Exception:
+            pass
+        suffix = Path(source_label).suffix.lower()
+        if suffix in {".jpg", ".jpeg"}:
+            return "image/jpeg"
+        return "image/png"
+
+    @staticmethod
+    def _coerce_response_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+            return "\n".join(p.strip() for p in parts if p.strip()).strip()
+        return str(content or "").strip()
+
+    def is_available(self) -> bool:
+        from app.core.config import get_settings
+
+        cfg = get_settings()
+        return bool(cfg.GOOGLE_API_KEY and cfg.GOOGLE_MODEL)
+
+    def extract_text(self, image_bytes: bytes, source_label: str) -> str:
+        if not image_bytes or not self.is_available():
+            return ""
+        try:
+            from langchain_core.messages import HumanMessage
+
+            from app.integrations.google_genai.client import get_gemini_chat_model
+
+            mime_type = self._detect_mime_type(image_bytes, source_label)
+            b64_data = base64.b64encode(image_bytes).decode("ascii")
+            model = get_gemini_chat_model()
+            prompt = (
+                f"Perform literal verbatim OCR on this structural engineering document or drawing "
+                f"image ({source_label}). Transcribe all clearly visible titles, member IDs, "
+                f"dimensions, rebar marks, bar diameters, spacing notes, schedules, table cells, "
+                f"and general notes exactly as printed. Preserve table rows cleanly using plain text. "
+                f"CRITICAL ENGINEERING RULE: Never guess, infer, or invent blurred, occluded, or "
+                f"missing numbers or text; omit unreadable text or mark it [unreadable]. "
+                f"Return plain text transcription only."
+            )
+            message = HumanMessage(
+                content=[
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime_type};base64,{b64_data}"},
+                    },
+                ]
+            )
+            response = model.invoke([message])
+            return self._coerce_response_text(getattr(response, "content", ""))
+        except Exception as exc:
+            logger.warning("Gemini Vision OCR failed for %s: %s", source_label, exc)
+            return ""
+
+
+class CompositeOCRProvider(OCRProvider):
+    """Tries local deterministic OCR first, then configured multimodal Gemini Vision OCR."""
+
+    def __init__(self, providers: list[OCRProvider] | None = None) -> None:
+        self._providers = (
+            providers
+            if providers is not None
+            else [TesseractOCRProvider(), GeminiVisionOCRProvider()]
+        )
+
+    def is_available(self) -> bool:
+        return any(provider.is_available() for provider in self._providers)
+
+    def extract_text(self, image_bytes: bytes, source_label: str) -> str:
+        for provider in self._providers:
+            if not provider.is_available():
+                continue
+            text = provider.extract_text(image_bytes, source_label).strip()
+            if text:
+                return text
+        return ""
 
 
 class DocumentProcessor(ABC):

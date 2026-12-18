@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from app.db.session import get_session_factory
+from app.document_processors.classifier import HeuristicDocumentClassifier
 from app.embeddings.vector_store import ProjectVectorStore
 from app.models.project import Document, DocumentChunk, Project
 from app.models.user import User
@@ -77,7 +78,10 @@ async def test_langgraph_mocked_gemini_and_scoped_vector_search(test_client, tmp
 
         vec_store = ProjectVectorStore(provider=MockEmbeddingProvider())
         runner = StructuralWorkflowRunner(
-            db, extractor=MockGeminiExtractor(), vector_store=vec_store
+            db,
+            extractor=MockGeminiExtractor(),
+            vector_store=vec_store,
+            document_classifier=HeuristicDocumentClassifier(),
         )
         job_result = await runner.run(
             job_id=job_a.id,

@@ -9,6 +9,7 @@ import { DocumentUploadPage } from "@/features/documents/DocumentUploadPage";
 import { ValidationPage } from "@/features/validation/ValidationPage";
 import { CadGenerationPage } from "@/features/cad-generation/CadGenerationPage";
 import { ProcessingWorkspacePage } from "@/features/processing/ProcessingWorkspacePage";
+import { DocumentAnalysisPage } from "@/features/extraction/DocumentAnalysisPage";
 import { AppShell } from "@/components/layout/AppShell";
 import { useAuthStore } from "@/stores/authStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -345,5 +346,154 @@ describe("Frontend Foundation & Core Workflows", () => {
 
     await userEvent.click(screen.getByRole("button", { name: /preview dxf/i }));
     expect(await screen.findByText(/1 renderable primitives/i)).toBeInTheDocument();
+  });
+
+  it("supports top select-all toggle and bulk verify/conflict actions in DocumentAnalysisPage", async () => {
+    const apiSpy = vi
+      .spyOn(apiClient, "apiRequest")
+      .mockImplementation(async (path: string, options?: RequestInit) => {
+        if (path.includes("/extractions/bulk") && options?.method === "PATCH") {
+          const body = JSON.parse(String(options.body));
+          return {
+            updated_count: body.record_ids.length,
+            verification_status: body.verification_status,
+          };
+        }
+        if (path.includes("/extractions")) {
+          return [
+            {
+              id: "r-1",
+              project_id: "proj-1",
+              document_id: "doc-1",
+              member_id: "F1",
+              member_type: "isolated_footing",
+              field_name: "width",
+              field_value: "1500",
+              unit: "mm",
+              source_reference: "F1.pdf",
+              original_text: "1500",
+              extraction_method: "deterministic_parser",
+              confidence: 1.0,
+              verification_status: "unverified",
+              is_inferred: false,
+              notes: null,
+              created_at: "2026-12-17T10:00:00Z",
+            },
+            {
+              id: "r-2",
+              project_id: "proj-1",
+              document_id: "doc-1",
+              member_id: "F1",
+              member_type: "isolated_footing",
+              field_name: "length",
+              field_value: "1500",
+              unit: "mm",
+              source_reference: "F1.pdf",
+              original_text: "1500",
+              extraction_method: "deterministic_parser",
+              confidence: 1.0,
+              verification_status: "unverified",
+              is_inferred: false,
+              notes: null,
+              created_at: "2026-12-17T10:00:00Z",
+            },
+          ];
+        }
+        return [];
+      });
+
+    renderWithProviders(<DocumentAnalysisPage />);
+    expect(await screen.findByText("width")).toBeInTheDocument();
+
+    // Top select-all toggle selects both visible rows
+    await userEvent.click(screen.getByLabelText(/toggle all visible rows/i));
+    expect(screen.getByText(/2 selected \(2\/2 visible\)/i)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /verify selected \(2\)/i }));
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(
+        "/projects/proj-1/extractions/bulk",
+        expect.objectContaining({
+          method: "PATCH",
+          body: JSON.stringify({ record_ids: ["r-1", "r-2"], verification_status: "verified" }),
+        })
+      );
+    });
+
+    // Individual row checkbox -> Flag Conflict Selected
+    await userEvent.click(screen.getByLabelText(/select f1 length/i));
+    await userEvent.click(screen.getByRole("button", { name: /flag conflict selected \(1\)/i }));
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(
+        "/projects/proj-1/extractions/bulk",
+        expect.objectContaining({
+          method: "PATCH",
+          body: JSON.stringify({ record_ids: ["r-2"], verification_status: "conflicting" }),
+        })
+      );
+    });
+  });
+
+  it("allows changing document category inline in DocumentUploadPage without renaming files", async () => {
+    const apiSpy = vi
+      .spyOn(apiClient, "apiRequest")
+      .mockImplementation(async (path: string, opts?: RequestInit) => {
+        if (path.endsWith("/documents") && (!opts?.method || opts.method === "GET")) {
+          return [
+            {
+              id: "doc-img-1",
+              project_id: "proj-1",
+              filename: "Gemini_Generated_Image.png",
+              file_extension: ".png",
+              mime_type: "image/png",
+              file_size_bytes: 4096,
+              category: "structural_drawing",
+              processing_status: "parsed",
+              parser_used: "pillow+ocr",
+              support_level: "full",
+              error_message: "Text extracted via OCR/Vision; verify dimensions and labels before CAD generation.",
+              metadata_json: { ocr_used: true },
+              created_at: "2026-12-18T12:00:00Z",
+              updated_at: "2026-12-18T12:00:00Z",
+            },
+          ];
+        }
+        if (path === "/documents/doc-img-1" && opts?.method === "PATCH") {
+          return {
+            id: "doc-img-1",
+            project_id: "proj-1",
+            filename: "Gemini_Generated_Image.png",
+            file_extension: ".png",
+            mime_type: "image/png",
+            file_size_bytes: 4096,
+            category: "architectural_drawing",
+            processing_status: "parsed",
+            parser_used: "pillow+ocr",
+            support_level: "full",
+            error_message: null,
+            metadata_json: { ocr_used: true, category_override: true },
+            created_at: "2026-12-18T12:00:00Z",
+            updated_at: "2026-12-18T12:01:00Z",
+          };
+        }
+        return [];
+      });
+
+    renderWithProviders(<DocumentUploadPage />);
+    const categorySelect = (await screen.findByLabelText(
+      /category for gemini_generated_image\.png/i
+    )) as HTMLSelectElement;
+    expect(categorySelect.value).toBe("structural_drawing");
+
+    await userEvent.selectOptions(categorySelect, "architectural_drawing");
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(
+        "/documents/doc-img-1",
+        expect.objectContaining({
+          method: "PATCH",
+          body: JSON.stringify({ category: "architectural_drawing" }),
+        })
+      );
+    });
   });
 });
