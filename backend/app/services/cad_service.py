@@ -98,27 +98,70 @@ class CadOrchestrationService:
         bar_spacing = CadOrchestrationService._req_mm(fields, "bottom_bar_spacing", member_id, project_default_units)
 
         bar_marks = [r.field_value for r in multi.get("bar_mark", []) if r.field_value]
-        bar_qtys = [
-            int(float(r.field_value))
+        qty_recs = [
+            r
             for r in multi.get("bar_quantity", [])
             if r.field_value and r.field_value.replace(".", "", 1).isdigit()
         ]
+        bar_qtys = [int(float(r.field_value)) for r in qty_recs if r.field_value]
         cut_lengths = [
-            _to_mm(r.field_value, r.unit) for r in multi.get("cut_length", []) if r.field_value
+            _to_mm(
+                r.field_value,
+                r.unit,
+                project_default_units=project_default_units,
+                field_name="cut_length",
+            )
+            for r in multi.get("cut_length", [])
+            if r.field_value
         ]
         shape_codes = [r.field_value for r in multi.get("shape_code", []) if r.field_value]
 
+        bend_dims: dict[str, float] = {}
+        for bkey, blabel in [
+            ("bend_a", "A"),
+            ("bend_b", "B"),
+            ("bend_c", "C"),
+            ("bend_d", "D"),
+        ]:
+            bval = CadOrchestrationService._opt_mm(fields, bkey, project_default_units)
+            if bval is not None:
+                bend_dims[blabel] = round(bval, 1)
+
         mark_x = bar_marks[0] if bar_marks else f"{member_id}-B1"
         mark_x_src = "source_provided" if bar_marks else "system_reference"
-        mark_y = bar_marks[1] if len(bar_marks) > 1 else (f"{mark_x}T" if not mark_x.endswith("T") else mark_x)
+        mark_y = (
+            bar_marks[1]
+            if len(bar_marks) > 1
+            else (f"{mark_x}T" if not mark_x.endswith("T") else mark_x)
+        )
         mark_y_src = "source_provided" if len(bar_marks) > 1 else "system_reference"
 
-        qty_x = bar_qtys[0] if bar_qtys else None
-        qty_y = bar_qtys[1] if len(bar_qtys) > 1 else qty_x
+        if (
+            len(bar_qtys) == 1
+            and bar_qtys[0] >= 2
+            and bar_qtys[0] % 2 == 0
+            and any(
+                tok in (qty_recs[0].original_text or "").lower()
+                for tok in ("each_way", "bottom_each_way", " ew")
+            )
+        ):
+            qty_x = bar_qtys[0] // 2
+            qty_y = bar_qtys[0] // 2
+        else:
+            qty_x = bar_qtys[0] if bar_qtys else None
+            qty_y = bar_qtys[1] if len(bar_qtys) > 1 else qty_x
 
-        trans_dia = CadOrchestrationService._opt_mm(fields, "bottom_transverse_diameter") or bar_dia
+        trans_dia = (
+            CadOrchestrationService._opt_mm(
+                fields, "bottom_transverse_diameter", project_default_units
+            )
+            or bar_dia
+        )
         trans_spacing = (
-            CadOrchestrationService._opt_mm(fields, "bottom_transverse_spacing") or bar_spacing
+            CadOrchestrationService._opt_mm(
+                fields, "bottom_transverse_spacing", project_default_units
+            )
+            or bar_spacing
         )
         src_ref = fields["bottom_bar_diameter"].source_reference or "verified_input"
 
@@ -131,6 +174,7 @@ class CadOrchestrationService:
             quantity_source="source_provided" if qty_x is not None else "derived",
             shape_code=shape_codes[0] if shape_codes else None,
             cut_length_mm=cut_lengths[0] if cut_lengths and cut_lengths[0] else None,
+            bending_dimensions=bend_dims or None,
             layer="bottom_longitudinal",
             source=src_ref,
             verification_status="verified",
@@ -143,15 +187,16 @@ class CadOrchestrationService:
             quantity=qty_y,
             quantity_source="source_provided" if qty_y is not None else "derived",
             shape_code=shape_codes[1] if len(shape_codes) > 1 else (shape_codes[0] if shape_codes else None),
-            cut_length_mm=cut_lengths[1] if len(cut_lengths) > 1 and cut_lengths[1] else None,
+            cut_length_mm=cut_lengths[1] if len(cut_lengths) > 1 and cut_lengths[1] else (cut_lengths[0] if cut_lengths and cut_lengths[0] else None),
+            bending_dimensions=bend_dims or None,
             layer="bottom_transverse",
             source=src_ref,
             verification_status="verified",
         )
 
         # Optional top reinforcement ONLY if explicitly supplied & verified
-        top_dia = CadOrchestrationService._opt_mm(fields, "top_bar_diameter")
-        top_spacing = CadOrchestrationService._opt_mm(fields, "top_bar_spacing")
+        top_dia = CadOrchestrationService._opt_mm(fields, "top_bar_diameter", project_default_units)
+        top_spacing = CadOrchestrationService._opt_mm(fields, "top_bar_spacing", project_default_units)
         top_long = None
         top_trans = None
         top_specified = False
@@ -353,14 +398,20 @@ class CadOrchestrationService:
         width_mm = CadOrchestrationService._req_mm(fields, "width", member_id, project_default_units)
         depth_mm = CadOrchestrationService._req_mm(fields, "length", member_id, project_default_units)
         cover_mm = CadOrchestrationService._req_mm(fields, "clear_cover", member_id, project_default_units)
-        bar_dia = CadOrchestrationService._req_mm(fields, "bottom_bar_diameter", member_id)
+        bar_dia = CadOrchestrationService._req_mm(
+            fields, "bottom_bar_diameter", member_id, project_default_units
+        )
         bar_qty = CadOrchestrationService._opt_int(fields, "bar_quantity")
         if bar_qty is None or bar_qty < 4:
             raise HTTPException(
                 status_code=422, detail=f"Column '{member_id}' requires verified 'bar_quantity' >= 4."
             )
-        tie_dia = CadOrchestrationService._req_mm(fields, "tie_diameter", member_id)
-        tie_spacing = CadOrchestrationService._req_mm(fields, "tie_spacing", member_id)
+        tie_dia = CadOrchestrationService._req_mm(
+            fields, "tie_diameter", member_id, project_default_units
+        )
+        tie_spacing = CadOrchestrationService._req_mm(
+            fields, "tie_spacing", member_id, project_default_units
+        )
 
         long_spec = ReinforcementSpec(
             bar_mark=fields["bar_mark"].field_value
@@ -370,7 +421,7 @@ class CadOrchestrationService:
             diameter_mm=bar_dia,
             quantity=bar_qty,
             quantity_source="source_provided",
-            cut_length_mm=CadOrchestrationService._opt_mm(fields, "cut_length"),
+            cut_length_mm=CadOrchestrationService._opt_mm(fields, "cut_length", project_default_units),
             source=fields["bottom_bar_diameter"].source_reference or "verified_input",
             verification_status="verified",
         )
@@ -378,15 +429,21 @@ class CadOrchestrationService:
             member_id=member_id,
             width_mm=width_mm,
             depth_mm=depth_mm,
-            height_mm=CadOrchestrationService._opt_mm(fields, "column_height"),
+            height_mm=CadOrchestrationService._opt_mm(fields, "column_height", project_default_units),
             clear_cover_mm=cover_mm,
             longitudinal_bars=long_spec,
             tie_diameter_mm=tie_dia,
             tie_spacing_mm=tie_spacing,
             tie_bar_mark=fields["tie_bar_mark"].field_value if "tie_bar_mark" in fields else None,
-            confinement_zone_spacing_mm=CadOrchestrationService._opt_mm(fields, "confinement_spacing"),
-            confinement_zone_length_mm=CadOrchestrationService._opt_mm(fields, "confinement_length"),
-            lap_splice_length_mm=CadOrchestrationService._opt_mm(fields, "lap_splice_length"),
+            confinement_zone_spacing_mm=CadOrchestrationService._opt_mm(
+                fields, "confinement_spacing", project_default_units
+            ),
+            confinement_zone_length_mm=CadOrchestrationService._opt_mm(
+                fields, "confinement_length", project_default_units
+            ),
+            lap_splice_length_mm=CadOrchestrationService._opt_mm(
+                fields, "lap_splice_length", project_default_units
+            ),
             concrete_grade=fields["concrete_grade"].field_value if "concrete_grade" in fields else None,
             steel_grade=fields["steel_grade"].field_value if "steel_grade" in fields else None,
             source_documents=source_docs,

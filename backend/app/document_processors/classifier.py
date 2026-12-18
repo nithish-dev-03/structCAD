@@ -41,6 +41,7 @@ ALLOWED_EXTENSIONS = {
     ".xlsx",
     ".xls",
     ".csv",
+    ".json",
     ".docx",
     ".png",
     ".jpg",
@@ -70,6 +71,11 @@ def validate_file_magic_and_extension(file_path: Path, filename: str) -> tuple[b
         return False, "File extension is JPEG, but JPEG SOI marker is missing."
     if ext == ".sdi" and b"\x00" in header:
         return False, "File extension is .sdi, but binary NUL bytes were detected."
+    if ext == ".json":
+        try:
+            json.loads(file_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            return False, f"File extension is .json, but content is not valid UTF-8 JSON: {exc}"
 
     return True, None
 
@@ -79,7 +85,7 @@ def is_non_design_reference_doc(
     extracted_text: str | None = None,
     category_hint: str | None = None,
 ) -> bool:
-    """Identify test matrices, data dictionaries, and runbooks that are NOT design drawings/schedules."""
+    """Identify test matrices, data dictionaries, QA reports, and runbooks that are NOT design inputs."""
     if category_hint == "non_design_reference":
         return True
     name = filename.lower()
@@ -91,6 +97,20 @@ def is_non_design_reference_doc(
             "testing_instructions",
             "upload_and_testing",
             "operator_runbook",
+            "source_inventory",
+            "conflict_report",
+            "missing_data_report",
+            "correction_log",
+            "extraction_report",
+            "validation_report",
+            "dxf_audit_manifest",
+            "data_consistency_report",
+            "qa_execution_report",
+            "expected_extraction_results",
+            "expected_generation_results",
+            "expected_member_classification",
+            "expected_validation_results",
+            "final_dataset_audit_report",
         )
     ):
         return True
@@ -102,6 +122,7 @@ def is_non_design_reference_doc(
             "expected_finding",
             "engineering data dictionary",
             "operator runbook for structcad",
+            "dynamic_audit_not_hardcoded",
         )
     )
 

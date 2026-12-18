@@ -65,11 +65,21 @@ export function CadGenerationPage() {
   });
 
   const availableMembers = React.useMemo(() => {
-    const scopePattern = /^(DEFAULT|PROJECT|UNSPECIFIED|SPAN[\s\-_]*\d+)$/i;
-    const fromRegistry = membersRegistry.map((m) => m.member_id);
+    const scopePattern = /^(DEFAULT|PROJECT|UNSPECIFIED|SPAN[\s\-_]*\d+|SCOPE:|GROUP:|RELATIONSHIP:)/i;
+    const archIds = new Set(
+      extractions
+        .filter((e) => e.member_type === "architectural_element" && e.member_id)
+        .map((e) => e.member_id!.trim().toUpperCase())
+    );
+    const fromRegistry = membersRegistry
+      .filter((m) => m.member_type !== "architectural_element")
+      .map((m) => m.member_id);
     const fromExtractions = extractions
       .map((e) => e.member_id)
-      .filter((id): id is string => Boolean(id && !scopePattern.test(id.trim())));
+      .filter(
+        (id): id is string =>
+          Boolean(id && !scopePattern.test(id.trim()) && !archIds.has(id.trim().toUpperCase()))
+      );
     return Array.from(new Set([...fromRegistry, ...fromExtractions]));
   }, [membersRegistry, extractions]);
 
@@ -262,11 +272,20 @@ export function CadGenerationPage() {
                 {availableMembers.length === 0 ? (
                   <option value="">No registered members in project</option>
                 ) : (
-                  availableMembers.map((id) => (
-                    <option key={id} value={id}>
-                      {id}
-                    </option>
-                  ))
+                  availableMembers.map((id) => {
+                    const reg = membersRegistry.find(
+                      (m) => m.member_id.toUpperCase() === id.toUpperCase()
+                    );
+                    const suffix = reg
+                      ? ` (${reg.member_type_label}${reg.member_type === "staircase" ? " — CAD unsupported" : ""})`
+                      : "";
+                    return (
+                      <option key={id} value={id}>
+                        {id}
+                        {suffix}
+                      </option>
+                    );
+                  })
                 )}
               </Select>
             </div>

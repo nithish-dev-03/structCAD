@@ -9,6 +9,7 @@ from app.document_processors.base import (
 from app.document_processors.cad_processor import DWGProcessor, DXFProcessor
 from app.document_processors.classifier import classify_document
 from app.document_processors.docx_image_processor import DocxProcessor, ImageProcessor
+from app.document_processors.json_processor import JSONProcessor
 from app.document_processors.pdf_processor import PDFProcessor
 from app.document_processors.sdi_processor import SDIProcessor
 from app.document_processors.spreadsheet_processor import CSVProcessor, ExcelProcessor
@@ -24,6 +25,7 @@ class ProcessorRegistry:
             ".xlsx": ExcelProcessor(),
             ".xls": ExcelProcessor(),
             ".csv": CSVProcessor(),
+            ".json": JSONProcessor(),
             ".docx": DocxProcessor(),
             ".dxf": DXFProcessor(),
             ".dwg": DWGProcessor(),

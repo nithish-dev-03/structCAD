@@ -523,6 +523,19 @@ class StructuralWorkflowRunner:
 
             if not doc.extracted_text or not doc.extracted_text.strip():
                 continue
+            if doc.parser_used == "json_stdlib":
+                ai_insights.append(
+                    {
+                        "document_id": doc.id,
+                        "filename": doc.filename,
+                        "detected_document_type": doc.category or "specification",
+                        "summary": f"Parsed structured JSON '{doc.filename}' ({doc_created} new candidate record(s)).",
+                        "annotations": [],
+                        "missing_fields": [],
+                        "extracted_count": doc_created,
+                    }
+                )
+                continue
             # Update progress before external LLM call so UI polling shows active document progress
             job = await self.db.get(ProcessingJob, state["job_id"])
             if job:

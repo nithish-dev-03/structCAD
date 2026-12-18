@@ -20,6 +20,7 @@ const TASK_TYPES = [
   { value: "pile_cap_reinforcement_detail", label: "Pile Cap Reinforcement Validation" },
   { value: "bored_pile_reinforcement_detail", label: "Bored Pile Reinforcement Validation" },
   { value: "abutment_reinforcement_detail", label: "Abutment Reinforcement Validation" },
+  { value: "staircase_reinforcement_detail", label: "Staircase Reinforcement Validation" },
   { value: "all_members_validation", label: "All Structural Members Validation" },
   { value: "architectural_plan_review", label: "Architectural Layout Review Only" },
 ];
@@ -264,6 +265,7 @@ export function ValidationPage() {
                           <option value="pile_cap">Pile Cap</option>
                           <option value="bored_pile">Bored Pile</option>
                           <option value="abutment">Abutment</option>
+                          <option value="staircase">Staircase</option>
                         </Select>
                         <Button
                           type="button"

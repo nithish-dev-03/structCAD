@@ -36,6 +36,7 @@ const ALLOWED_EXTENSIONS = [
   ".xlsx",
   ".xls",
   ".csv",
+  ".json",
   ".docx",
   ".png",
   ".jpg",
@@ -161,6 +162,9 @@ function describeQueuedFile(file: File): {
   if (ext === ".pdf") return { ext, badgeText: "Drawing / Schedule (.pdf)", variant: "info", isDwg: false };
   if (ext === ".xlsx" || ext === ".xls" || ext === ".csv") {
     return { ext, badgeText: `Schedule (${ext})`, variant: "info", isDwg: false };
+  }
+  if (ext === ".json") {
+    return { ext, badgeText: "Engineering JSON (.json)", variant: "info", isDwg: false };
   }
   if (ext === ".docx") return { ext, badgeText: "Specification (.docx)", variant: "info", isDwg: false };
   if (ext === ".png" || ext === ".jpg" || ext === ".jpeg") {

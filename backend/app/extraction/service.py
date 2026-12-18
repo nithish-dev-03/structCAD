@@ -89,11 +89,27 @@ class DeterministicTextFallbackExtractor:
         r"(?:clear\s*cover|cover)\s*[:=\-]?\s*(?P<cover>\d{2,3})\s*(?P<unit>mm)?",
         re.IGNORECASE,
     )
-    CONCRETE_RE = re.compile(r"\b(M\d{2}|C\d{2}/\d{2})\b")
-    MEMBER_TOKEN_RE = re.compile(
-        r"\b(?:PC-[AP]\d+|BP-[AP]\d+-\d+|DS-\d+|CB-(?:S\d+|P\d+)|G\d+-S\d+|P\d+-C\d+|A\d+|F\d+|B\d+|C\d+)\b",
+    SCOPED_COVER_RE = re.compile(
+        r"\b(?P<label>Ftg|Footing|Foundation|Col|Column|Beam|Slab|Stair(?:case)?)\s*[:=]?\s*(?P<cover>\d{2,3})\s*(?P<unit>mm)?\b",
         re.IGNORECASE,
     )
+    CONCRETE_RE = re.compile(r"\b(M\d{2}|C\d{2}/\d{2})\b")
+    MEMBER_TOKEN_RE = re.compile(
+        r"\b(?:PC-[AP]\d+|BP-[AP]\d+-\d+|DS-\d+|CB-(?:S\d+|P\d+)|G\d+-S\d+|P\d+-C\d+|ST-\d+(?:-[A-Z]+)?|F\d+-[A-Z]+\d+|C-[A-Z]+\d+-[A-Z]+|B\d+-[A-Z]+\d+-[A-Z]+\d+-[A-Z]+|A\d+|F\d+|B\d+|C\d+)\b",
+        re.IGNORECASE,
+    )
+
+    _SCOPE_COVER_MAP = {
+        "ftg": "isolated_footing",
+        "footing": "isolated_footing",
+        "foundation": "isolated_footing",
+        "col": "column",
+        "column": "column",
+        "beam": "beam",
+        "slab": "deck_slab",
+        "stair": "staircase",
+        "staircase": "staircase",
+    }
 
     @staticmethod
     def _infer_line_member_type(line: str, member_id: str) -> str | None:
@@ -102,6 +118,7 @@ class DeterministicTextFallbackExtractor:
             ("bored-pile", "bored_pile"),
             ("bored pile", "bored_pile"),
             ("pile cap", "pile_cap"),
+            ("staircase", "staircase"),
             ("deck slab", "deck_slab"),
             ("cross beam", "cross_beam"),
             ("longitudinal girder", "longitudinal_girder"),
@@ -119,6 +136,28 @@ class DeterministicTextFallbackExtractor:
         self, *, filename: str, content: str, task_type: str
     ) -> StructuredEngineeringExtraction:
         items: list[ExtractedFieldItem] = []
+
+        # Member-type scoped cover legends (e.g., "Cover: Ftg 50mm, Col 40mm, Beam 30mm, Slab 20mm, Stair 25mm")
+        for raw_line in content.splitlines():
+            if "cover" in raw_line.lower():
+                scoped_hits = list(self.SCOPED_COVER_RE.finditer(raw_line))
+                if len(scoped_hits) >= 2:
+                    for sm in scoped_hits:
+                        mtype = self._SCOPE_COVER_MAP.get(sm.group("label").lower())
+                        if mtype:
+                            items.append(
+                                ExtractedFieldItem(
+                                    member_id=f"SCOPE:{mtype.upper()}",
+                                    member_type=mtype,
+                                    field_name="clear_cover",
+                                    field_value=sm.group("cover"),
+                                    unit=sm.group("unit") or "mm",
+                                    source_reference=filename,
+                                    original_text=raw_line.strip()[:160],
+                                    confidence=0.95,
+                                    is_inferred=False,
+                                )
+                            )
 
         for match in self.FOOTING_DIM_RE.finditer(content):
             member = match.group("member").upper()
@@ -142,9 +181,15 @@ class DeterministicTextFallbackExtractor:
                     )
 
         # Structured GA / engineering memo line extraction with clause-scoped member attribution
+        in_cad_geom_section = False
         for lineno, raw_line in enumerate(content.splitlines(), start=1):
             full_line = raw_line.strip()
             if not full_line:
+                continue
+            if full_line.startswith("[CAD Geometry Summary"):
+                in_cad_geom_section = True
+                continue
+            if in_cad_geom_section:
                 continue
             # Split semicolon-delimited clauses so member attributes in one clause never bleed into another
             clauses = [c.strip() for c in re.split(r";", full_line) if c.strip()]
@@ -265,56 +310,62 @@ class DeterministicTextFallbackExtractor:
                             )
                         )
 
-        # Fallback regexes for simple single-member F/B/C sheets when no detailed line match found
-        member_hint_match = re.search(r"\b([FBC]\d+)\b", content)
-        default_member = member_hint_match.group(1).upper() if member_hint_match else None
+        # Fallback regexes for simple single-member F/B/C sheets when no multi-type scope is present
+        single_member_hint = None
+        if not any(i.member_id and i.member_id.startswith("SCOPE:") for i in items):
+            member_hint_match = re.search(r"\b([FBC]\d+)\b", content)
+            single_member_hint = member_hint_match.group(1).upper() if member_hint_match else None
 
-        for match in self.REBAR_RE.finditer(content):
-            snippet = match.group(0)
-            items.append(
-                ExtractedFieldItem(
-                    member_id=default_member,
-                    member_type="isolated_footing"
-                    if (default_member or "").startswith("F")
-                    else None,
-                    field_name="bottom_bar_diameter",
-                    field_value=match.group("dia"),
-                    unit="mm",
-                    source_reference=filename,
-                    original_text=snippet,
-                    confidence=0.9,
-                    is_inferred=False,
+        if single_member_hint and not any(
+            it.member_id == single_member_hint and it.field_name == "bottom_bar_diameter"
+            for it in items
+        ):
+            for match in self.REBAR_RE.finditer(content):
+                snippet = match.group(0)
+                items.append(
+                    ExtractedFieldItem(
+                        member_id=single_member_hint,
+                        member_type="isolated_footing"
+                        if single_member_hint.startswith("F")
+                        else None,
+                        field_name="bottom_bar_diameter",
+                        field_value=match.group("dia"),
+                        unit="mm",
+                        source_reference=filename,
+                        original_text=snippet,
+                        confidence=0.9,
+                        is_inferred=False,
+                    )
                 )
-            )
-            items.append(
-                ExtractedFieldItem(
-                    member_id=default_member,
-                    member_type="isolated_footing"
-                    if (default_member or "").startswith("F")
-                    else None,
-                    field_name="bottom_bar_spacing",
-                    field_value=match.group("spacing"),
-                    unit=match.group("unit") or "mm",
-                    source_reference=filename,
-                    original_text=snippet,
-                    confidence=0.9,
-                    is_inferred=False,
+                items.append(
+                    ExtractedFieldItem(
+                        member_id=single_member_hint,
+                        member_type="isolated_footing"
+                        if single_member_hint.startswith("F")
+                        else None,
+                        field_name="bottom_bar_spacing",
+                        field_value=match.group("spacing"),
+                        unit=match.group("unit") or "mm",
+                        source_reference=filename,
+                        original_text=snippet,
+                        confidence=0.9,
+                        is_inferred=False,
+                    )
                 )
-            )
 
-        if default_member:
+        if single_member_hint:
             inferred_footing_type = (
                 "isolated_footing"
-                if default_member.startswith("F")
+                if single_member_hint.startswith("F")
                 and ("footing" in content.lower() or "footing" in filename.lower())
                 else None
             )
-            if not any(i.member_id == default_member and i.field_name == "clear_cover" for i in items):
+            if not any(i.member_id == single_member_hint and i.field_name == "clear_cover" for i in items):
                 cover_match = self.COVER_RE.search(content)
-                if cover_match:
+                if cover_match and len(list(self.SCOPED_COVER_RE.finditer(content))) < 2:
                     items.append(
                         ExtractedFieldItem(
-                            member_id=default_member,
+                            member_id=single_member_hint,
                             member_type=inferred_footing_type,
                             field_name="clear_cover",
                             field_value=cover_match.group("cover"),
@@ -326,12 +377,12 @@ class DeterministicTextFallbackExtractor:
                         )
                     )
 
-            if not any(i.member_id == default_member and i.field_name == "concrete_grade" for i in items):
+            if not any(i.member_id == single_member_hint and i.field_name == "concrete_grade" for i in items):
                 conc_match = self.CONCRETE_RE.search(content)
                 if conc_match:
                     items.append(
                         ExtractedFieldItem(
-                            member_id=default_member,
+                            member_id=single_member_hint,
                             member_type=inferred_footing_type,
                             field_name="concrete_grade",
                             field_value=conc_match.group(1),

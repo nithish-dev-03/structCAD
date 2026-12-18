@@ -12,6 +12,7 @@ from app.engineering.member_taxonomy import (
     FieldSpecTuple,
     MemberClassificationResult,
     classify_structural_member,
+    detect_group_label_ids,
     get_compatible_task_for_member_type,
     get_member_required_specs,
     is_generic_or_null_type,
@@ -22,6 +23,7 @@ from app.engineering.units import (
     COUNT_FIELDS,
     DIMENSIONAL_FIELDS,
     REBAR_DIAMETER_FIELDS,
+    SIGNED_DIMENSIONAL_FIELDS,
     parse_count_value,
     parse_dimensional_value_to_mm,
 )
@@ -44,6 +46,7 @@ TASK_REQUIRED_FIELDS: dict[str, list[tuple[str, str]]] = {
     "pile_cap_reinforcement_detail": [(f, d) for f, d, _ in MEMBER_REQUIRED_FIELDS["pile_cap"]],
     "bored_pile_reinforcement_detail": [(f, d) for f, d, _ in MEMBER_REQUIRED_FIELDS["bored_pile"]],
     "abutment_reinforcement_detail": [(f, d) for f, d, _ in MEMBER_REQUIRED_FIELDS["abutment"]],
+    "staircase_reinforcement_detail": [(f, d) for f, d, _ in MEMBER_REQUIRED_FIELDS["staircase"]],
     "architectural_plan_review": [
         (f, d) for f, d, _ in MEMBER_REQUIRED_FIELDS["architectural_plan_review"]
     ],
@@ -52,10 +55,21 @@ TASK_REQUIRED_FIELDS: dict[str, list[tuple[str, str]]] = {
 STANDARD_BAR_DIAMETERS_MM = {6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 25.0, 28.0, 32.0, 36.0, 40.0}
 MULTI_VALUE_SCHEDULE_FIELDS = {
     "bar_mark",
+    "top_bar_mark",
     "cut_length",
+    "top_cut_length",
     "bar_quantity",
+    "bottom_bar_quantity",
+    "top_bar_quantity",
     "bars_per_member",
     "shape_code",
+    "top_shape_code",
+    "bend_a",
+    "bend_b",
+    "bend_c",
+    "bend_d",
+    "bbs_unit_weight",
+    "bbs_total_weight",
 }
 ELIGIBLE_VERIFICATION_STATUSES = {"verified"}
 
@@ -323,7 +337,7 @@ def _evaluate_member_records(
         "stem_height",
         "base_width",
     ):
-        if dim_name in fields_map and fields_map[dim_name]:
+        if dim_name in fields_map and fields_map[dim_name] and dim_name not in SIGNED_DIMENSIONAL_FIELDS:
             rec = fields_map[dim_name][0]
             mm_val = parsed_mm_by_record.get(rec.id)
             if mm_val is not None:
@@ -547,6 +561,13 @@ async def check_member_cad_eligibility(
     document_texts = [(d.filename, d.extracted_text or "") for d in docs if d.extracted_text]
 
     # Exact identity match ONLY (no fuzzy matching!)
+    all_member_ids_in_project = {
+        r.member_id.strip().upper()
+        for r in all_records
+        if r.member_id and not is_scope_identifier(r.member_id)
+    }
+    group_label_ids = detect_group_label_ids(all_member_ids_in_project)
+
     member_records = [
         r
         for r in all_records
@@ -556,31 +577,58 @@ async def check_member_cad_eligibility(
         and str(r.field_value).strip() != ""
     ]
 
-    classification = classify_structural_member(
-        member_id=target_member,
-        records=member_records,
-        document_texts=document_texts,
-        existing_member=existing_member,
-    )
+    if target_member in group_label_ids or (
+        not member_records
+        and existing_member is None
+        and target_member in detect_group_label_ids(all_member_ids_in_project | {target_member})
+    ):
+        classification = MemberClassificationResult(
+            member_id=target_member,
+            member_type="unknown",
+            confidence=0.0,
+            is_ambiguous=False,
+            needs_human_review=False,
+            member_found=False,
+            classification_source="group_label_only",
+            classification_status="not_found",
+            review_status="needs_review",
+            review_reason=(
+                f"'{target_member}' is a member type/group label (individual members exist such as "
+                + ", ".join(sorted(m for m in all_member_ids_in_project if m.startswith(f"{target_member}-"))[:4])
+                + "). Select an individual member ID."
+            ),
+        )
+    else:
+        classification = classify_structural_member(
+            member_id=target_member,
+            records=member_records,
+            document_texts=document_texts,
+            existing_member=existing_member,
+        )
 
-    # 1. Non-existent member -> explicit MEMBER_NOT_FOUND (never fabricate footing fields!)
+    # 1. Non-existent member or bare group label -> explicit block (never fabricate footing fields!)
     if not classification.member_found:
         return {
             "eligible": False,
             "status": "GENERATION_BLOCKED",
-            "eligibility_code": "MEMBER_NOT_FOUND",
+            "eligibility_code": (
+                "GROUP_LABEL_ONLY"
+                if classification.classification_source == "group_label_only"
+                else "MEMBER_NOT_FOUND"
+            ),
             "member_found": False,
             "member_id": target_member,
             "drawing_type": drawing_type,
             "member_type": "unknown",
             "classification_confidence": 0.0,
             "classification_status": "not_found",
-            "classification_source": "not_found",
+            "classification_source": classification.classification_source,
             "review_status": "needs_review",
             "needs_classification_review": False,
             "supporting_sources": [],
             "reasons": [
-                f"Member '{target_member}' does not exist in this project's structural member registry or extracted records."
+                classification.review_reason
+                or f"Member '{target_member}' does not exist in this project's structural member registry or extracted records."
             ],
             "missing_fields": [],
             "unverified_fields": [],
@@ -683,11 +731,16 @@ async def check_member_cad_eligibility(
             )
 
     for rec in all_records:
-        if (
-            rec.member_id is None
-            and rec.field_value is not None
-            and str(rec.field_value).strip() != ""
-        ):
+        if rec.field_value is None or str(rec.field_value).strip() == "":
+            continue
+        raw_mid = (rec.member_id or "").strip().upper()
+        # Allow genuine project-wide materials (concrete/steel) or matching member-type SCOPE records ONLY.
+        if (rec.member_id is None or raw_mid == "PROJECT") and rec.field_name in {
+            "concrete_grade",
+            "steel_grade",
+        }:
+            project_wide[rec.field_name].append(rec)
+        elif raw_mid == f"SCOPE:{classification.member_type.upper()}":
             project_wide[rec.field_name].append(rec)
 
     fields_map: dict[str, list[ExtractedRecord]] = {}
@@ -721,6 +774,43 @@ async def check_member_cad_eligibility(
     field_provenance = _format_extracted_values(
         fields_map, project_default_units=project_default_units
     )
+
+    # Check relationship conflicts explicitly targeting this member (without blocking unrelated members!)
+    rel_recs_by_scope: dict[str, list[ExtractedRecord]] = defaultdict(list)
+    for rec in all_records:
+        if rec.member_id and rec.member_id.strip().upper().startswith("SCOPE:REL:"):
+            rel_recs_by_scope[rec.member_id.strip().upper()].append(rec)
+    for rel_scope_id, rel_recs in sorted(rel_recs_by_scope.items()):
+        if not any(
+            (r.field_value or "").strip().upper() == target_member for r in rel_recs
+        ):
+            continue
+        assigned_vals = {
+            (r.field_value or "").strip().upper() for r in rel_recs if r.field_value
+        }
+        if len(assigned_vals) > 1 or any(r.verification_status == "conflicting" for r in rel_recs):
+            eval_res["conflicts"].append(
+                {
+                    "field_name": f"relationship:{rel_scope_id}",
+                    "message": (
+                        f"Column-to-footing relationship conflict on {rel_scope_id} affecting '{target_member}': "
+                        + ", ".join(
+                            f"{r.field_value} ({r.source_reference or 'unknown'})"
+                            for r in rel_recs
+                        )
+                    ),
+                    "values": [
+                        {
+                            "record_id": r.id,
+                            "value": r.field_value,
+                            "unit": r.unit,
+                            "source": r.source_reference,
+                            "verification_status": r.verification_status,
+                        }
+                        for r in rel_recs
+                    ],
+                }
+            )
 
     # Enforce classification review, untyped/generic rejection, and task compatibility
     if untyped_or_generic_records and classification.review_status != "approved":
@@ -767,19 +857,7 @@ async def check_member_cad_eligibility(
                 continue
             verified_fields[fname] = verified_list[0]
             verified_multi[fname] = verified_list
-        elif fname in required_names:
-            unverified_fields.append(
-                {
-                    "field_name": fname,
-                    "record_id": recs[0].id,
-                    "value": recs[0].field_value,
-                    "unit": recs[0].unit,
-                    "verification_status": recs[0].verification_status,
-                    "extraction_method": recs[0].extraction_method,
-                    "source_reference": recs[0].source_reference,
-                }
-            )
-        else:
+        elif fname in required_names or fname in member_specific:
             unverified_fields.append(
                 {
                     "field_name": fname,
@@ -996,6 +1074,17 @@ async def run_deterministic_validation(
         else:
             raw_by_member[m_key].append(rec)
             by_member_fields[m_key][rec.field_name].append(rec)
+
+    # Demote bare group labels (e.g. 'F1') to GROUP:F1 scope when concrete child members ('F1-A1') exist
+    group_label_ids = detect_group_label_ids(set(raw_by_member.keys()))
+    for grp_id in sorted(group_label_ids):
+        grp_recs = raw_by_member.pop(grp_id, [])
+        by_member_fields.pop(grp_id, None)
+        for gr in grp_recs:
+            scope_fields[f"GROUP:{grp_id}"][gr.field_name].append(gr)
+        stale_grp_member = members_by_code.pop(grp_id, None)
+        if stale_grp_member is not None and stale_grp_member.approval_status != "classification_confirmed":
+            await db.delete(stale_grp_member)
 
     selected_filter = (
         {m.strip().upper() for m in selected_members if m.strip()}

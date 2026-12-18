@@ -16,6 +16,7 @@ from app.embeddings.vector_store import ProjectVectorStore
 from app.engineering.member_taxonomy import (
     MEMBER_TYPE_LABELS,
     classify_structural_member,
+    detect_group_label_ids,
     is_scope_identifier,
     normalize_member_type,
 )
@@ -434,8 +435,13 @@ async def list_project_member_registry(
         if r.member_id and not is_scope_identifier(r.member_id):
             recs_by_code.setdefault(r.member_id.strip().upper(), []).append(r)
 
+    group_label_ids = detect_group_label_ids(set(members_by_code) | set(recs_by_code))
     all_codes = sorted(
-        {c for c in set(members_by_code) | set(recs_by_code) if not is_scope_identifier(c)}
+        {
+            c
+            for c in set(members_by_code) | set(recs_by_code)
+            if not is_scope_identifier(c) and c not in group_label_ids
+        }
     )
     out: list[MemberRegistryEntryRead] = []
     for code in all_codes:

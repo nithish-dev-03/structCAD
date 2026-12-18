@@ -15,6 +15,8 @@ CanonicalMemberType = Literal[
     "pile_cap",
     "bored_pile",
     "abutment",
+    "staircase",
+    "architectural_element",
     "unknown",
 ]
 
@@ -29,6 +31,8 @@ ALL_CANONICAL_MEMBER_TYPES: tuple[CanonicalMemberType, ...] = (
     "pile_cap",
     "bored_pile",
     "abutment",
+    "staircase",
+    "architectural_element",
     "unknown",
 )
 
@@ -45,6 +49,8 @@ MEMBER_TYPE_LABELS: dict[str, str] = {
     "pile_cap": "Pile Cap",
     "bored_pile": "Bored Pile",
     "abutment": "Abutment",
+    "staircase": "Staircase",
+    "architectural_element": "Architectural Element",
     "unknown": "Unknown / Ambiguous",
 }
 
@@ -94,6 +100,16 @@ _MEMBER_TYPE_ALIASES: dict[str, CanonicalMemberType] = {
     "drilled_shaft": "bored_pile",
     "abutment": "abutment",
     "abutment_wall": "abutment",
+    "staircase": "staircase",
+    "stair": "staircase",
+    "stairs": "staircase",
+    "rc_staircase": "staircase",
+    "reinforced_concrete_staircase": "staircase",
+    "architectural_element": "architectural_element",
+    "architectural_opening": "architectural_element",
+    "door": "architectural_element",
+    "window": "architectural_element",
+    "ventilator": "architectural_element",
     "unknown": "unknown",
     "ambiguous": "unknown",
     "general": "unknown",
@@ -366,6 +382,28 @@ MEMBER_REQUIRED_FIELDS: dict[str, list[FieldSpecTuple]] = {
             ("bottom_bar_spacing", "bar_spacing"),
         ),
     ],
+    "staircase": [
+        ("width", "Staircase flight width (mm) is required.", ("width",)),
+        ("length", "Staircase flight span (mm) is required.", ("length", "flight_span", "span")),
+        ("thickness", "Staircase waist slab thickness (mm) is required.", ("thickness", "waist_slab")),
+        ("clear_cover", "Staircase concrete clear cover (mm) is required.", ("clear_cover",)),
+        (
+            "bottom_bar_diameter",
+            "Staircase main reinforcement bar diameter (mm) is required.",
+            ("bottom_bar_diameter", "bar_diameter"),
+        ),
+        (
+            "bottom_bar_spacing",
+            "Staircase main reinforcement spacing (mm) is required.",
+            ("bottom_bar_spacing", "bar_spacing"),
+        ),
+        ("riser_mm", "Staircase riser height (mm) is required.", ("riser_mm",)),
+        ("tread_mm", "Staircase tread depth (mm) is required.", ("tread_mm",)),
+    ],
+    "architectural_element": [
+        ("arch_width", "Architectural opening/element width (mm) is required.", ("arch_width",)),
+        ("arch_height", "Architectural opening/element height (mm) is required.", ("arch_height",)),
+    ],
     "architectural_plan_review": [
         ("width", "Plan width dimension is required.", ("width",)),
         ("length", "Plan length dimension is required.", ("length",)),
@@ -415,14 +453,19 @@ TASK_COMPATIBILITY_REGISTRY: dict[str, dict[str, Any]] = {
         "compatible_member_types": {"abutment"},
         "cad_supported": False,
     },
+    "staircase_reinforcement_detail": {
+        "label": "Staircase Reinforcement Validation (CAD unsupported)",
+        "compatible_member_types": {"staircase"},
+        "cad_supported": False,
+    },
     "architectural_plan_review": {
         "label": "Architectural Layout Review",
-        "compatible_member_types": set(ALL_CANONICAL_MEMBER_TYPES) - {"unknown"},
+        "compatible_member_types": {"architectural_element"} | (set(ALL_CANONICAL_MEMBER_TYPES) - {"unknown"}),
         "cad_supported": False,
     },
     "all_members_validation": {
         "label": "All Structural Members Validation",
-        "compatible_member_types": set(ALL_CANONICAL_MEMBER_TYPES) - {"unknown"},
+        "compatible_member_types": set(ALL_CANONICAL_MEMBER_TYPES) - {"unknown", "architectural_element"},
         "cad_supported": False,
     },
 }
@@ -462,20 +505,43 @@ def is_generic_or_null_type(raw: Optional[str]) -> bool:
 
 
 def is_scope_identifier(member_id: Optional[str]) -> bool:
-    """Return True for project-wide or span-level scope identifiers (not individual members)."""
+    """Return True for project-wide, group-level, relationship, or span scope IDs."""
     if member_id is None:
         return True
     clean = re.sub(r"\s+", "-", member_id.strip().upper())
     if clean in {"", "DEFAULT", "PROJECT", "UNSPECIFIED"}:
         return True
+    if clean.startswith(("SCOPE:", "GROUP:", "RELATIONSHIP:")):
+        return True
     return bool(re.match(r"^SPAN-\d+$", clean))
+
+
+def detect_group_label_ids(member_ids: set[str], explicit_groups: set[str] | None = None) -> set[str]:
+    """Identify bare type/group tokens (e.g. 'F1') when concrete child members ('F1-A1') exist.
+
+    Preserves single-member projects (e.g. F1_Input_S200 where F1 is the sole footing) while preventing
+    multi-footing/beam/column group labels from being registered alongside F1-A1, F1-A4, etc.
+    """
+    normalized_ids = {m.strip().upper() for m in member_ids if m and m.strip()}
+    groups = {g.strip().upper() for g in (explicit_groups or set()) if g and g.strip()}
+    out: set[str] = set()
+    for mid in normalized_ids:
+        if re.match(r"^[FBCS]\d+$", mid):
+            has_child = any(
+                other != mid and (other.startswith(f"{mid}-") or other.startswith(f"{mid}_"))
+                for other in normalized_ids
+            )
+            if has_child or mid in groups:
+                out.add(mid)
+    return out
 
 
 # Context phrase patterns (stronger than bare ID prefixes)
 _TEXT_CONTEXT_PATTERNS: list[tuple[re.Pattern[str], CanonicalMemberType, str]] = [
     (re.compile(r"\bbored[\s\-]*pile", re.IGNORECASE), "bored_pile", "bored pile description"),
     (re.compile(r"\bpile[\s\-]*cap", re.IGNORECASE), "pile_cap", "pile cap description"),
-    (re.compile(r"\bdeck\s+slab\b|\bbridge\s+deck\b", re.IGNORECASE), "deck_slab", "deck slab description"),
+    (re.compile(r"\bstaircase\b|\bwaist\s+slab\b", re.IGNORECASE), "staircase", "staircase description"),
+    (re.compile(r"\b(?:deck|cantilever|two[\s\-]*way|one[\s\-]*way)\s+slab\b|\bbridge\s+deck\b", re.IGNORECASE), "deck_slab", "slab description"),
     (re.compile(r"\bcross[\s\-]*beam\b|\bdiaphragm\b", re.IGNORECASE), "cross_beam", "cross beam description"),
     (re.compile(r"\b(?:longitudinal\s+)?girder\b", re.IGNORECASE), "longitudinal_girder", "girder description"),
     (re.compile(r"\bpier\s+column\b|\bintermediate\s+pier\b|\bpier\b", re.IGNORECASE), "pier", "pier description"),
@@ -487,16 +553,17 @@ _TEXT_CONTEXT_PATTERNS: list[tuple[re.Pattern[str], CanonicalMemberType, str]] =
 
 # Weak ID prefix hints — NEVER authoritative on their own (triggers needs_human_review if uncorroborated)
 _ID_HINT_PATTERNS: list[tuple[re.Pattern[str], CanonicalMemberType]] = [
+    (re.compile(r"^ST[\-_]\d+", re.IGNORECASE), "staircase"),
     (re.compile(r"^BP[\-_]", re.IGNORECASE), "bored_pile"),
     (re.compile(r"^PC[\-_]", re.IGNORECASE), "pile_cap"),
-    (re.compile(r"^DS[\-_]?\d+", re.IGNORECASE), "deck_slab"),
+    (re.compile(r"^(?:DS[\-_]?\d+|BAL[\-_]|S\d+[\-_](?:GF|FF|SF|TF))", re.IGNORECASE), "deck_slab"),
     (re.compile(r"^CB[\-_]", re.IGNORECASE), "cross_beam"),
     (re.compile(r"^G\d+[\-_]S\d+", re.IGNORECASE), "longitudinal_girder"),
     (re.compile(r"^P\d+[\-_]C\d+", re.IGNORECASE), "pier"),
     (re.compile(r"^A\d+$", re.IGNORECASE), "abutment"),
-    (re.compile(r"^(?:CF|F)\d+$", re.IGNORECASE), "isolated_footing"),
-    (re.compile(r"^B\d+$", re.IGNORECASE), "beam"),
-    (re.compile(r"^C\d+$", re.IGNORECASE), "column"),
+    (re.compile(r"^(?:CF|F)\d+(?:[\-_][A-Z]+\d+)?$", re.IGNORECASE), "isolated_footing"),
+    (re.compile(r"^B\d+(?:[\-_][A-Z]+\d+)?", re.IGNORECASE), "beam"),
+    (re.compile(r"^(?:C\d+|C[\-_][A-Z]+\d+[\-_])", re.IGNORECASE), "column"),
 ]
 
 
@@ -889,5 +956,7 @@ def get_compatible_task_for_member_type(member_type: str) -> str | None:
         "pile_cap": "pile_cap_reinforcement_detail",
         "bored_pile": "bored_pile_reinforcement_detail",
         "abutment": "abutment_reinforcement_detail",
+        "staircase": "staircase_reinforcement_detail",
+        "architectural_element": "architectural_plan_review",
     }
     return mapping.get(canonical)

@@ -57,6 +57,25 @@ DIMENSIONAL_FIELDS: set[str] = {
     "span",
     "span_length",
     "toe_elevation",
+    "bottom_elevation",
+    "top_elevation",
+    "bend_a",
+    "bend_b",
+    "bend_c",
+    "bend_d",
+    "top_cut_length",
+    "riser_mm",
+    "tread_mm",
+    "arch_width",
+    "arch_height",
+    "distribution_bar_diameter",
+    "distribution_bar_spacing",
+}
+
+SIGNED_DIMENSIONAL_FIELDS: set[str] = {
+    "bottom_elevation",
+    "top_elevation",
+    "toe_elevation",
 }
 
 COUNT_FIELDS: set[str] = {
@@ -64,6 +83,7 @@ COUNT_FIELDS: set[str] = {
     "bottom_bar_quantity",
     "top_bar_quantity",
     "bars_per_member",
+    "arch_quantity",
 }
 
 REBAR_DIAMETER_FIELDS: set[str] = {
@@ -72,6 +92,7 @@ REBAR_DIAMETER_FIELDS: set[str] = {
     "top_bar_diameter",
     "stirrup_diameter",
     "tie_diameter",
+    "distribution_bar_diameter",
 }
 
 
