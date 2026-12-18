@@ -220,23 +220,37 @@ class CadOrchestrationService:
         depth_mm = CadOrchestrationService._req_mm(fields, "thickness", member_id, project_default_units)
         span_mm = CadOrchestrationService._req_mm(fields, "length", member_id, project_default_units)
         cover_mm = CadOrchestrationService._req_mm(fields, "clear_cover", member_id, project_default_units)
-        bot_dia = CadOrchestrationService._req_mm(fields, "bottom_bar_diameter", member_id)
-        bot_qty = CadOrchestrationService._opt_int(fields, "bottom_bar_quantity")
+        bot_dia = CadOrchestrationService._req_mm(
+            fields, "bottom_bar_diameter", member_id, project_default_units
+        )
+        bot_qty = CadOrchestrationService._opt_int(
+            fields, "bottom_bar_quantity"
+        ) or CadOrchestrationService._opt_int(fields, "bar_quantity")
         if bot_qty is None:
             raise HTTPException(
                 status_code=422, detail=f"Missing verified 'bottom_bar_quantity' for beam '{member_id}'."
             )
-        top_dia = CadOrchestrationService._req_mm(fields, "top_bar_diameter", member_id)
+        top_dia = CadOrchestrationService._req_mm(
+            fields, "top_bar_diameter", member_id, project_default_units
+        )
         top_qty = CadOrchestrationService._opt_int(fields, "top_bar_quantity")
         if top_qty is None:
             raise HTTPException(
                 status_code=422, detail=f"Missing verified 'top_bar_quantity' for beam '{member_id}'."
             )
-        st_dia = CadOrchestrationService._req_mm(fields, "stirrup_diameter", member_id)
-        st_spacing = CadOrchestrationService._req_mm(fields, "stirrup_spacing", member_id)
+        st_dia = CadOrchestrationService._req_mm(
+            fields, "stirrup_diameter", member_id, project_default_units
+        )
+        st_spacing = CadOrchestrationService._req_mm(
+            fields, "stirrup_spacing", member_id, project_default_units
+        )
 
-        left_sp = CadOrchestrationService._opt_mm(fields, "stirrup_left_spacing")
-        right_sp = CadOrchestrationService._opt_mm(fields, "stirrup_right_spacing")
+        left_sp = CadOrchestrationService._opt_mm(
+            fields, "stirrup_left_spacing", project_default_units
+        )
+        right_sp = CadOrchestrationService._opt_mm(
+            fields, "stirrup_right_spacing", project_default_units
+        )
         st_src = fields["stirrup_spacing"].source_reference or "verified_input"
 
         if left_sp or right_sp:
@@ -278,14 +292,17 @@ class CadOrchestrationService:
                 )
             ]
 
+        bot_mark_rec = fields.get("bottom_bar_mark") or fields.get("bar_mark")
         bot_spec = ReinforcementSpec(
-            bar_mark=fields["bottom_bar_mark"].field_value
-            if "bottom_bar_mark" in fields and fields["bottom_bar_mark"].field_value
+            bar_mark=bot_mark_rec.field_value
+            if bot_mark_rec and bot_mark_rec.field_value
             else f"{member_id}-B1",
-            bar_mark_source="source_provided" if "bottom_bar_mark" in fields else "system_reference",
+            bar_mark_source="source_provided" if bot_mark_rec and bot_mark_rec.field_value else "system_reference",
             diameter_mm=bot_dia,
             quantity=bot_qty,
             quantity_source="source_provided",
+            cut_length_mm=CadOrchestrationService._opt_mm(fields, "cut_length", project_default_units),
+            shape_code=fields["shape_code"].field_value if "shape_code" in fields and fields["shape_code"].field_value else None,
             source=fields["bottom_bar_diameter"].source_reference or "verified_input",
             verification_status="verified",
         )
@@ -301,6 +318,11 @@ class CadOrchestrationService:
             verification_status="verified",
         )
 
+        anchorage_mm = CadOrchestrationService._opt_mm(
+            fields, "anchorage_length", project_default_units
+        ) or CadOrchestrationService._opt_mm(
+            fields, "lap_or_coupler_length", project_default_units
+        )
         beam_ir = BeamDetailIR(
             member_id=member_id,
             span_mm=span_mm,
@@ -310,7 +332,7 @@ class CadOrchestrationService:
             bottom_longitudinal=bot_spec,
             top_longitudinal=top_spec,
             stirrup_zones=zones,
-            anchorage_length_mm=CadOrchestrationService._opt_mm(fields, "anchorage_length"),
+            anchorage_length_mm=anchorage_mm,
             concrete_grade=fields["concrete_grade"].field_value if "concrete_grade" in fields else None,
             steel_grade=fields["steel_grade"].field_value if "steel_grade" in fields else None,
             source_documents=source_docs,

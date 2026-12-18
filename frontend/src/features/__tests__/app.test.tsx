@@ -569,4 +569,132 @@ describe("Frontend Foundation & Core Workflows", () => {
       screen.getByRole("button", { name: /validate g1-s1 as longitudinal girder/i })
     ).toBeInTheDocument();
   });
+
+  it("resolves cross-document conflicts from ValidationPage using POST /conflicts/resolve", async () => {
+    const mockValidation = {
+      project_id: "proj-1",
+      task_type: "beam_reinforcement_detail",
+      overall_status: "Conflicting Data",
+      available_inputs: ["length"],
+      required_inputs: ["width", "thickness", "length"],
+      missing_items: [],
+      validation_results: [
+        {
+          id: "val-conflict-1",
+          project_id: "proj-1",
+          task_type: "beam_reinforcement_detail",
+          member_id: "B1",
+          rule_code: "CROSS_DOC_CONFLICT",
+          status: "conflict",
+          message: "Conflicting extracted values for B1.length across sources.",
+          details: {
+            field_name: "length",
+            values: [
+              { record_id: "rec-a", value: "6000", unit: "mm", source: "schedule.xlsx" },
+              { record_id: "rec-b", value: "5850", unit: "mm", source: "ga_plan.dxf" },
+            ],
+          },
+          created_at: "2026-12-18T12:00:00Z",
+        },
+      ],
+      conflict_count: 1,
+      unverified_count: 2,
+      compatible_members: [],
+      excluded_members: [],
+      members_needing_classification_review: [],
+    };
+    const apiSpy = vi
+      .spyOn(apiClient, "apiRequest")
+      .mockImplementation(async (path: string, opts?: RequestInit) => {
+        if (path.startsWith("/projects/proj-1/validation") && !opts?.method) {
+          return mockValidation;
+        }
+        if (path === "/projects/proj-1/validate" && opts?.method === "POST") {
+          return mockValidation;
+        }
+        if (path === "/projects/proj-1/conflicts/resolve" && opts?.method === "POST") {
+          return { resolved: true, member_id: "B1", field_name: "length" };
+        }
+        return {};
+      });
+
+    renderWithProviders(<ValidationPage />);
+    const keepBtn = await screen.findByRole("button", {
+      name: /keep 6000 mm \(schedule\.xlsx\)/i,
+    });
+    await userEvent.click(keepBtn);
+
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(
+        "/projects/proj-1/conflicts/resolve",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            selected_record_id: "rec-a",
+            rejected_record_ids: ["rec-b"],
+            notes: "Resolved by engineer in Completeness & Validation",
+          }),
+        })
+      );
+    });
+  });
+
+  it("renders Pause and Re-check & Resume on ProcessingWorkspacePage HITL gate", async () => {
+    const apiSpy = vi
+      .spyOn(apiClient, "apiRequest")
+      .mockImplementation(async (path: string, opts?: RequestInit) => {
+        if (path === "/projects/proj-1/jobs" && !opts?.method) {
+          return [
+            {
+              id: "job-1",
+              project_id: "proj-1",
+              job_type: "langgraph_pipeline",
+              task_type: "beam_reinforcement_detail",
+              status: "waiting_for_review",
+              current_stage: "human_review_gate",
+              progress_percent: 92,
+              logs: [],
+              result_summary: { overall_status: "Needs Review" },
+              error_message: null,
+              requires_human_action: true,
+              created_at: "2026-12-18T12:00:00Z",
+              updated_at: "2026-12-18T12:00:00Z",
+            },
+          ];
+        }
+        if (path === "/jobs/job-1/resume" && opts?.method === "POST") {
+          return {
+            id: "job-1",
+            project_id: "proj-1",
+            job_type: "langgraph_pipeline",
+            task_type: "beam_reinforcement_detail",
+            status: "waiting_for_review",
+            current_stage: "human_review_gate",
+            progress_percent: 92,
+            logs: [],
+            result_summary: { resume_no_change: true },
+            error_message: null,
+            requires_human_action: true,
+            created_at: "2026-12-18T12:00:00Z",
+            updated_at: "2026-12-18T12:01:00Z",
+          };
+        }
+        return [];
+      });
+
+    renderWithProviders(<ProcessingWorkspacePage />);
+    expect(await screen.findByRole("button", { name: /^pause$/i })).toBeInTheDocument();
+    const recheckBtn = screen.getByRole("button", { name: /re-check & resume/i });
+    await userEvent.click(recheckBtn);
+
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(
+        "/jobs/job-1/resume",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ action: "recheck", notes: undefined }),
+        })
+      );
+    });
+  });
 });

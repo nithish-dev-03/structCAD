@@ -191,6 +191,33 @@ export function CadGenerationPage() {
                     Source gaps: {eligibility.missing_source_documents.map((s) => s.message).join(" | ")}
                   </div>
                 )}
+                {eligibility.field_provenance && eligibility.field_provenance.length > 0 && (
+                  <div className="rounded border bg-muted/30 p-2 text-[11px]">
+                    <div className="mb-1 font-semibold text-foreground">
+                      Member Field Provenance ({eligibility.field_provenance.length})
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {eligibility.field_provenance.map((fp) => (
+                        <span
+                          key={fp.record_id}
+                          title={`Source: ${fp.source_reference ?? "none"} | Orig: ${fp.original_text ?? ""}`}
+                          className="inline-flex items-center gap-1 rounded border bg-background px-1.5 py-0.5 font-mono"
+                        >
+                          <span>
+                            {fp.field_name}={fp.value}
+                            {fp.unit ? ` ${fp.unit}` : ""}
+                            {fp.normalized_mm !== null && fp.unit && fp.unit !== "mm"
+                              ? ` (${fp.normalized_mm} mm)`
+                              : ""}
+                          </span>
+                          <span className="text-[10px] text-muted-foreground">
+                            [{fp.verification_status}]
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 <div className="flex flex-wrap gap-2 pt-1">
                   <Button
                     type="button"

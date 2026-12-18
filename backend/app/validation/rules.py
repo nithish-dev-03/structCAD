@@ -39,6 +39,7 @@ TASK_REQUIRED_FIELDS: dict[str, list[tuple[str, str]]] = {
     ],
     "beam_reinforcement_detail": [(f, d) for f, d, _ in MEMBER_REQUIRED_FIELDS["beam"]],
     "column_reinforcement_detail": [(f, d) for f, d, _ in MEMBER_REQUIRED_FIELDS["column"]],
+    "pier_reinforcement_detail": [(f, d) for f, d, _ in MEMBER_REQUIRED_FIELDS["pier"]],
     "deck_slab_reinforcement_detail": [(f, d) for f, d, _ in MEMBER_REQUIRED_FIELDS["deck_slab"]],
     "pile_cap_reinforcement_detail": [(f, d) for f, d, _ in MEMBER_REQUIRED_FIELDS["pile_cap"]],
     "bored_pile_reinforcement_detail": [(f, d) for f, d, _ in MEMBER_REQUIRED_FIELDS["bored_pile"]],

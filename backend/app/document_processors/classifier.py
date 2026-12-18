@@ -74,6 +74,38 @@ def validate_file_magic_and_extension(file_path: Path, filename: str) -> tuple[b
     return True, None
 
 
+def is_non_design_reference_doc(
+    filename: str,
+    extracted_text: str | None = None,
+    category_hint: str | None = None,
+) -> bool:
+    """Identify test matrices, data dictionaries, and runbooks that are NOT design drawings/schedules."""
+    if category_hint == "non_design_reference":
+        return True
+    name = filename.lower()
+    if any(
+        token in name
+        for token in (
+            "test_case_matrix",
+            "data_dictionary",
+            "testing_instructions",
+            "upload_and_testing",
+            "operator_runbook",
+        )
+    ):
+        return True
+    low_text = (extracted_text or "")[:1200].lower()
+    return any(
+        phrase in low_text
+        for phrase in (
+            "expected_gate_state",
+            "expected_finding",
+            "engineering data dictionary",
+            "operator runbook for structcad",
+        )
+    )
+
+
 def classify_document(filename: str, parsed: ParsedDocumentResult) -> str:
     """Deterministic engineering document classifier with provenance-safe heuristics."""
     name = filename.lower()

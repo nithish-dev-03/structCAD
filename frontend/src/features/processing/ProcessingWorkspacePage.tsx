@@ -73,14 +73,27 @@ export function ProcessingWorkspacePage() {
       setResumeNotes("");
       if (resumed.status === "completed") {
         toast.success("All checks passed — workflow ready for CAD generation");
+      } else if (resumed.status === "cancelled") {
+        toast.info("Workflow cancelled by engineer");
       } else {
         const summary = resumed.result_summary as
-          | { validation_status?: string; missing_count?: number; conflict_count?: number }
+          | {
+              validation_status?: string;
+              missing_count?: number;
+              conflict_count?: number;
+              resume_no_change?: boolean;
+            }
           | null;
-        const reason = summary?.validation_status
-          ? `${summary.validation_status} (missing=${summary.missing_count ?? 0}, conflicts=${summary.conflict_count ?? 0})`
-          : "Validation checks still require attention";
-        toast.warning(`Workflow remains at Human Review Gate: ${reason}`);
+        if (summary?.resume_no_change) {
+          toast.warning(
+            "No records, verifications, or classifications changed since pause. Resolve remaining items before resuming."
+          );
+        } else {
+          const reason = summary?.validation_status
+            ? `${summary.validation_status} (missing=${summary.missing_count ?? 0}, conflicts=${summary.conflict_count ?? 0})`
+            : "Validation checks still require attention";
+          toast.warning(`Workflow remains at Human Review Gate: ${reason}`);
+        }
       }
     },
     onError: (err) => {
@@ -142,6 +155,7 @@ export function ProcessingWorkspacePage() {
               <option value="footing_reinforcement_detail">Footing Reinforcement Detail</option>
               <option value="beam_reinforcement_detail">Beam Reinforcement Detail</option>
               <option value="column_reinforcement_detail">Column Reinforcement Detail</option>
+              <option value="all_members_validation">All Structural Members Validation</option>
             </Select>
             <Button
               type="button"
@@ -291,9 +305,20 @@ export function ProcessingWorkspacePage() {
                       onChange={(e) => setResumeNotes(e.target.value)}
                     />
                     <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        resumeMutation.mutate({ jobId: activeJob.id, action: "pause" })
+                      }
+                      disabled={resumeMutation.isPending}
+                    >
+                      Pause
+                    </Button>
+                    <Button
                       size="sm"
                       onClick={() =>
-                        resumeMutation.mutate({ jobId: activeJob.id, action: "continue" })
+                        resumeMutation.mutate({ jobId: activeJob.id, action: "recheck" })
                       }
                       disabled={resumeMutation.isPending}
                     >

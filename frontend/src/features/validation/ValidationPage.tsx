@@ -84,6 +84,33 @@ export function ValidationPage() {
     },
   });
 
+  const resolveConflictMutation = useMutation({
+    mutationFn: ({
+      selectedRecordId,
+      rejectedRecordIds,
+    }: {
+      selectedRecordId: string;
+      rejectedRecordIds: string[];
+    }) =>
+      workflowService.resolveConflict(activeProjectId!, {
+        selected_record_id: selectedRecordId,
+        rejected_record_ids: rejectedRecordIds,
+        notes: "Resolved by engineer in Completeness & Validation",
+      }),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["extractions", activeProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["validation", activeProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["cad-eligibility", activeProjectId] });
+      runValidationMutation.mutate();
+      toast.success(
+        `Resolved conflict on ${res.member_id ?? "PROJECT"}.${res.field_name}`
+      );
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to resolve conflict");
+    },
+  });
+
   const manualEntryMutation = useMutation({
     mutationFn: () =>
       documentService.createManualExtraction(activeProjectId!, {
@@ -466,26 +493,72 @@ export function ValidationPage() {
                     Click &ldquo;Run Deterministic Checks&rdquo; to evaluate project data.
                   </p>
                 ) : (
-                  validation.validation_results.map((res) => (
-                    <div
-                      key={res.id}
-                      className="flex items-start justify-between gap-3 rounded-md border p-3 text-xs"
-                    >
-                      <div>
-                        <div className="flex items-center gap-2 font-mono font-semibold">
-                          {res.status === "failed" || res.status === "conflict" ? (
-                            <AlertOctagon className="h-3.5 w-3.5 text-destructive" />
-                          ) : (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                          )}
-                          <span>{res.rule_code}</span>
-                          {res.member_id && <span>({res.member_id})</span>}
+                  validation.validation_results.map((res) => {
+                    const conflictValues = Array.isArray(
+                      (res.details as { values?: unknown } | null)?.values
+                    )
+                      ? ((res.details as {
+                          values: Array<{
+                            record_id?: string;
+                            value?: string;
+                            unit?: string | null;
+                            source?: string | null;
+                          }>;
+                        }).values ?? [])
+                      : [];
+                    return (
+                      <div
+                        key={res.id}
+                        className="flex flex-col gap-2 rounded-md border p-3 text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <div className="flex items-center gap-2 font-mono font-semibold">
+                              {res.status === "failed" || res.status === "conflict" ? (
+                                <AlertOctagon className="h-3.5 w-3.5 text-destructive" />
+                              ) : (
+                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                              )}
+                              <span>{res.rule_code}</span>
+                              {res.member_id && <span>({res.member_id})</span>}
+                            </div>
+                            <p className="mt-1 text-muted-foreground">{res.message}</p>
+                          </div>
+                          <StatusBadge status={res.status} />
                         </div>
-                        <p className="mt-1 text-muted-foreground">{res.message}</p>
+                        {res.status === "conflict" && conflictValues.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 border-t pt-2">
+                            {conflictValues.map((cv) => {
+                              if (!cv.record_id) return null;
+                              const otherIds = conflictValues
+                                .map((o) => o.record_id)
+                                .filter(
+                                  (id): id is string => Boolean(id && id !== cv.record_id)
+                                );
+                              return (
+                                <Button
+                                  key={cv.record_id}
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 px-2 text-[11px]"
+                                  disabled={resolveConflictMutation.isPending}
+                                  onClick={() =>
+                                    resolveConflictMutation.mutate({
+                                      selectedRecordId: cv.record_id!,
+                                      rejectedRecordIds: otherIds,
+                                    })
+                                  }
+                                >
+                                  Keep {cv.value} {cv.unit ?? ""} ({cv.source ?? "source"})
+                                </Button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
-                      <StatusBadge status={res.status} />
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </CardContent>
             </Card>

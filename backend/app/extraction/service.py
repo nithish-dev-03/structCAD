@@ -141,116 +141,129 @@ class DeterministicTextFallbackExtractor:
                         )
                     )
 
-        # Structured GA / engineering memo line extraction with member-list attribution
+        # Structured GA / engineering memo line extraction with clause-scoped member attribution
         for lineno, raw_line in enumerate(content.splitlines(), start=1):
-            line = raw_line.strip()
-            if not line:
+            full_line = raw_line.strip()
+            if not full_line:
                 continue
-            members_in_line = [m.upper() for m in self.MEMBER_TOKEN_RE.findall(line)]
-
-            # Span drift / bearing callouts (e.g., "SPAN 1 = 23850 mm" or "Span 1 C/C Bearing = 24000 mm")
-            span_match = re.search(
-                r"\bSPAN\s*(1|2)\b[^=\d]{0,30}=?\s*(\d{4,6})\s*(mm|m)\b",
-                line,
-                re.IGNORECASE,
-            )
-            if span_match and not members_in_line:
-                span_id = f"SPAN-{span_match.group(1)}"
-                items.append(
-                    ExtractedFieldItem(
-                        member_id=span_id,
-                        member_type="unknown",
-                        field_name="span_length",
-                        field_value=span_match.group(2),
-                        unit=span_match.group(3),
-                        source_reference=f"{filename}#line={lineno}",
-                        original_text=line,
-                        confidence=0.95,
-                        is_inferred=False,
-                    )
+            # Split semicolon-delimited clauses so member attributes in one clause never bleed into another
+            clauses = [c.strip() for c in re.split(r";", full_line) if c.strip()]
+            for line in clauses:
+                # Span drift / bearing callouts (e.g., "SPAN 1 = 23850 mm" or "Span 1 C/C Bearing = 24000 mm")
+                span_match = re.search(
+                    r"\bSPAN\s*(1|2)\b[^=\d]{0,30}=?\s*(\d{4,6})\s*(mm|m)\b",
+                    line,
+                    re.IGNORECASE,
                 )
-
-            if not members_in_line:
-                continue
-
-            src_ref = f"{filename}#line={lineno}"
-            inferred_line_type = self._infer_line_member_type(line, members_in_line[0])
-
-            # Key-value pairs on the line
-            kv_patterns: list[tuple[re.Pattern[str], str, str | None]] = [
-                (re.compile(r"\bWidth\s*[:=]?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE), "width", "mm"),
-                (
-                    re.compile(r"\b(?:Depth|Thickness)\s*(?:as|=|:)?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE),
-                    "thickness",
-                    "mm",
-                ),
-                (re.compile(r"\bStem\s+Height\s*[:=]?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE), "stem_height", "mm"),
-                (re.compile(r"\bDia(?:meter)?\s*[:=]?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE), "diameter", "mm"),
-                (
-                    re.compile(r"\b(?:Clear\s*)?Cover\s*(?:to|=|:)?\s*(\d{2,3})\s*(mm)\b", re.IGNORECASE),
-                    "clear_cover",
-                    "mm",
-                ),
-                (
-                    re.compile(r"\b(?:Concrete(?:\s+grade)?\s*(?:as|=|:)?)\s*(M\d{2}|C\d{2}/\d{2})\b", re.IGNORECASE),
-                    "concrete_grade",
-                    None,
-                ),
-            ]
-            dim_pair = re.search(r"(\d{3,5})\s*[xX×]\s*(\d{3,5})\s*(mm)\b", line)
-
-            for m_id in dict.fromkeys(members_in_line):
-                mtype = inferred_line_type
-                if mtype == "isolated_footing" and any(
-                    it.member_id == m_id and it.source_reference == filename for it in items
-                ):
-                    continue
-                for pat, fname, unit_default in kv_patterns:
-                    m = pat.search(line)
-                    if m:
-                        eff_fname = (
-                            "width" if fname == "thickness" and mtype == "abutment" else fname
+                members_in_clause = [m.upper() for m in self.MEMBER_TOKEN_RE.findall(line)]
+                if span_match and not members_in_clause:
+                    span_id = f"SPAN-{span_match.group(1)}"
+                    items.append(
+                        ExtractedFieldItem(
+                            member_id=span_id,
+                            member_type="unknown",
+                            field_name="span_length",
+                            field_value=span_match.group(2),
+                            unit=span_match.group(3),
+                            source_reference=f"{filename}#line={lineno}",
+                            original_text=line,
+                            confidence=0.95,
+                            is_inferred=False,
                         )
+                    )
+                    continue
+
+                if not members_in_clause:
+                    continue
+
+                # Check if members are explicitly listed together at clause prefix before ":" / "(" / "and"
+                prefix_part = re.split(r"[:(]", line, maxsplit=1)[0]
+                prefix_members = [m.upper() for m in self.MEMBER_TOKEN_RE.findall(prefix_part)]
+                if len(prefix_members) >= 1:
+                    target_members = list(dict.fromkeys(prefix_members))
+                elif len(members_in_clause) == 1:
+                    target_members = [members_in_clause[0]]
+                else:
+                    # Multiple unrelated members in prose without an explicit shared callout prefix -> skip cross-attribution
+                    continue
+
+                src_ref = f"{filename}#line={lineno}"
+                inferred_line_type = self._infer_line_member_type(line, target_members[0])
+
+                kv_patterns: list[tuple[re.Pattern[str], str, str | None]] = [
+                    (re.compile(r"\bWidth\s*[:=]?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE), "width", "mm"),
+                    (
+                        re.compile(r"\b(?:Depth|Thickness)\s*(?:as|=|:)?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE),
+                        "thickness",
+                        "mm",
+                    ),
+                    (re.compile(r"\bStem\s+Height\s*[:=]?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE), "stem_height", "mm"),
+                    (re.compile(r"\bDia(?:meter)?\s*[:=]?\s*(\d{2,5})\s*(mm)\b", re.IGNORECASE), "diameter", "mm"),
+                    (
+                        re.compile(r"\b(?:Clear\s*)?Cover\s*(?:to|=|:)?\s*(\d{2,3})\s*(mm)\b", re.IGNORECASE),
+                        "clear_cover",
+                        "mm",
+                    ),
+                    (
+                        re.compile(r"\b(?:Concrete(?:\s+grade)?\s*(?:as|=|:)?)\s*(M\d{2}|C\d{2}/\d{2})\b", re.IGNORECASE),
+                        "concrete_grade",
+                        None,
+                    ),
+                ]
+                dim_pair = re.search(r"(\d{3,5})\s*[xX×]\s*(\d{3,5})\s*(mm)\b", line)
+
+                for m_id in target_members:
+                    mtype = inferred_line_type
+                    if mtype == "isolated_footing" and any(
+                        it.member_id == m_id and it.source_reference == filename for it in items
+                    ):
+                        continue
+                    for pat, fname, unit_default in kv_patterns:
+                        m = pat.search(line)
+                        if m:
+                            eff_fname = (
+                                "width" if fname == "thickness" and mtype == "abutment" else fname
+                            )
+                            items.append(
+                                ExtractedFieldItem(
+                                    member_id=m_id,
+                                    member_type=mtype,
+                                    field_name=eff_fname,
+                                    field_value=m.group(1),
+                                    unit=m.group(2) if m.lastindex and m.lastindex >= 2 else unit_default,
+                                    source_reference=src_ref,
+                                    original_text=line,
+                                    confidence=0.92,
+                                    is_inferred=False,
+                                )
+                            )
+                    if dim_pair and not re.match(r"^F\d+$", m_id):
                         items.append(
                             ExtractedFieldItem(
                                 member_id=m_id,
                                 member_type=mtype,
-                                field_name=eff_fname,
-                                field_value=m.group(1),
-                                unit=m.group(2) if m.lastindex and m.lastindex >= 2 else unit_default,
+                                field_name="width",
+                                field_value=dim_pair.group(1),
+                                unit=dim_pair.group(3),
                                 source_reference=src_ref,
                                 original_text=line,
                                 confidence=0.92,
                                 is_inferred=False,
                             )
                         )
-                if dim_pair and not re.match(r"^F\d+$", m_id):
-                    items.append(
-                        ExtractedFieldItem(
-                            member_id=m_id,
-                            member_type=mtype,
-                            field_name="width",
-                            field_value=dim_pair.group(1),
-                            unit=dim_pair.group(3),
-                            source_reference=src_ref,
-                            original_text=line,
-                            confidence=0.92,
-                            is_inferred=False,
+                        items.append(
+                            ExtractedFieldItem(
+                                member_id=m_id,
+                                member_type=mtype,
+                                field_name="length",
+                                field_value=dim_pair.group(2),
+                                unit=dim_pair.group(3),
+                                source_reference=src_ref,
+                                original_text=line,
+                                confidence=0.92,
+                                is_inferred=False,
+                            )
                         )
-                    )
-                    items.append(
-                        ExtractedFieldItem(
-                            member_id=m_id,
-                            member_type=mtype,
-                            field_name="length",
-                            field_value=dim_pair.group(2),
-                            unit=dim_pair.group(3),
-                            source_reference=src_ref,
-                            original_text=line,
-                            confidence=0.92,
-                            is_inferred=False,
-                        )
-                    )
 
         # Fallback regexes for simple single-member F/B/C sheets when no detailed line match found
         member_hint_match = re.search(r"\b([FBC]\d+)\b", content)

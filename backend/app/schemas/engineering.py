@@ -106,7 +106,24 @@ class ProcessRequest(BaseModel):
 
 
 class ResumeJobRequest(BaseModel):
-    action: str = Field(default="continue", max_length=64)
+    action: Literal[
+        "continue",
+        "recheck",
+        "resolve_conflict",
+        "reject_record",
+        "verify_record",
+        "pause",
+        "cancel",
+    ] = "continue"
+    notes: Optional[str] = None
+    selected_record_id: Optional[str] = None
+    rejected_record_ids: Optional[list[str]] = None
+    record_ids: Optional[list[str]] = None
+
+
+class ConflictResolveRequest(BaseModel):
+    selected_record_id: str
+    rejected_record_ids: list[str] = Field(default_factory=list)
     notes: Optional[str] = None
 
 

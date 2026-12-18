@@ -26,6 +26,7 @@ from app.models.user import User
 from app.models.workflow import ProcessingJob, WorkflowCheckpoint
 from app.repositories.project_repo import ProjectRepository
 from app.schemas.engineering import (
+    ConflictResolveRequest,
     MemberClassificationConfirmRequest,
     MemberRegistryEntryRead,
     MissingInformationRead,
@@ -38,7 +39,7 @@ from app.schemas.engineering import (
 )
 from app.services.audit_service import record_audit_log
 from app.validation.rules import run_deterministic_validation
-from app.workflows.graph import StructuralWorkflowRunner
+from app.workflows.graph import StructuralWorkflowRunner, apply_conflict_resolution
 
 router = APIRouter(tags=["Processing & Validation"])
 
@@ -234,8 +235,44 @@ async def resume_job(
         vector_store=vector_store,
         document_classifier=document_classifier,
     )
-    resumed = await runner.resume(job=job, action=payload.action, notes=payload.notes)
+    try:
+        resumed = await runner.resume(
+            job=job,
+            action=payload.action,
+            notes=payload.notes,
+            actor_email=current_user.email,
+            selected_record_id=payload.selected_record_id,
+            rejected_record_ids=payload.rejected_record_ids,
+            record_ids=payload.record_ids,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return ProcessingJobRead.model_validate(resumed)
+
+
+@router.post("/projects/{project_id}/conflicts/resolve")
+async def resolve_project_conflict(
+    project_id: str,
+    payload: ConflictResolveRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Resolve an engineering data conflict explicitly while preserving rejected records and audit history."""
+    await ProjectRepository.get_owned(db, project_id, current_user.id)
+    try:
+        result = await apply_conflict_resolution(
+            db,
+            project_id=project_id,
+            owner_id=current_user.id,
+            actor_email=current_user.email,
+            selected_record_id=payload.selected_record_id,
+            rejected_record_ids=payload.rejected_record_ids,
+            notes=payload.notes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await db.commit()
+    return result
 
 
 @router.post("/jobs/{job_id}/cancel", response_model=ProcessingJobRead)

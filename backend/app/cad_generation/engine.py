@@ -196,10 +196,32 @@ class CadGenerationEngine:
         bot = beam.bottom_longitudinal
         top = beam.top_longitudinal
 
+        if bot.quantity is None or bot.quantity < 2:
+            raise ValueError(
+                f"Beam '{beam.member_id}' requires explicit bottom longitudinal bar quantity >= 2."
+            )
+        if top.quantity is None or top.quantity < 2:
+            raise ValueError(
+                f"Beam '{beam.member_id}' requires explicit top longitudinal bar quantity >= 2."
+            )
+        if not beam.stirrup_zones:
+            raise ValueError(f"Beam '{beam.member_id}' requires at least one stirrup spacing zone.")
+
+        max_st_dia = max(z.diameter_mm for z in beam.stirrup_zones)
+        core_w = width - 2.0 * cover - 2.0 * max_st_dia
+        core_d = depth - 2.0 * cover - 2.0 * max_st_dia
+        if core_w <= 0 or core_d <= 0:
+            raise ValueError(
+                f"Beam '{beam.member_id}' clear cover and stirrup diameter exceed section dimensions."
+            )
+
+        # Validate & compute BBS prerequisites before emitting DXF geometry
+        bbs_items = calculate_beam_bbs(beam)
+
         # 1. Longitudinal Elevation at (0, 0)
         draw_rectangle(msp, 0, 0, span, depth, layers["concrete"])
-        bot_y = cover + bot.diameter_mm / 2.0
-        top_y = depth - cover - top.diameter_mm / 2.0
+        bot_y = cover + max_st_dia + bot.diameter_mm / 2.0
+        top_y = depth - cover - max_st_dia - top.diameter_mm / 2.0
         msp.add_line(
             (cover, bot_y),
             (span - cover, bot_y),
@@ -234,9 +256,14 @@ class CadGenerationEngine:
         zone_summary = " | ".join(
             f"{z.zone_name}: T{int(z.diameter_mm)}@{int(z.spacing_mm)}" for z in beam.stirrup_zones
         )
+        anchorage_note = (
+            f" | ANCH: {int(beam.anchorage_length_mm)} mm"
+            if beam.anchorage_length_mm is not None
+            else ""
+        )
         add_label(
             msp,
-            f"ELEVATION - BEAM {beam.member_id} | BOT: {bot.quantity}-T{int(bot.diameter_mm)} ({bot.bar_mark}) | TOP: {top.quantity}-T{int(top.diameter_mm)} ({top.bar_mark})",
+            f"ELEVATION - BEAM {beam.member_id} | BOT: {bot.quantity}-T{int(bot.diameter_mm)} ({bot.bar_mark}) | TOP: {top.quantity}-T{int(top.diameter_mm)} ({top.bar_mark}){anchorage_note}",
             (0, depth + 80),
             layers["annotations"],
         )
@@ -260,14 +287,18 @@ class CadGenerationEngine:
             depth - 2 * cover,
             layers["rebar_top"],
         )
-        # Render exact bottom and top bar counts across section width
+        # Render exact bottom and top bar counts without any silent fallback
         for row_y, qty, dia, layer_key in [
-            (cover + bot.diameter_mm / 2.0, bot.quantity or 2, bot.diameter_mm, "rebar_main"),
-            (depth - cover - top.diameter_mm / 2.0, top.quantity or 2, top.diameter_mm, "rebar_top"),
+            (bot_y, bot.quantity, bot.diameter_mm, "rebar_main"),
+            (top_y, top.quantity, top.diameter_mm, "rebar_top"),
         ]:
             r = max(5.0, dia / 2.0)
-            x_start = sec_x + cover + r
-            x_end = sec_x + width - cover - r
+            x_start = sec_x + cover + max_st_dia + r
+            x_end = sec_x + width - cover - max_st_dia - r
+            if x_end < x_start:
+                raise ValueError(
+                    f"Beam '{beam.member_id}' bars (dia={dia} mm) do not fit inside cover/stirrup core."
+                )
             for i in range(qty):
                 bx = x_start if qty == 1 else x_start + (i / (qty - 1)) * (x_end - x_start)
                 msp.add_circle((bx, row_y), radius=r, dxfattribs={"layer": layers[layer_key]})
@@ -286,7 +317,7 @@ class CadGenerationEngine:
         )
 
         add_title_and_notes(msp, ir, origin_x=0, origin_y=-480, layers=layers)
-        return calculate_beam_bbs(beam)
+        return bbs_items
 
     def _render_column_detail(
         self, msp, ir: CADDrawingIR, layers: dict[str, str]
@@ -298,7 +329,11 @@ class CadGenerationEngine:
         depth = col.depth_mm
         cover = col.clear_cover_mm
         bar = col.longitudinal_bars
-        qty = bar.quantity or 4
+        qty = bar.quantity
+        if qty is None or qty < 4:
+            raise ValueError(
+                f"Column '{col.member_id}' requires explicit longitudinal bar quantity >= 4."
+            )
 
         # 1. Column Cross-Section at (0, 0)
         draw_rectangle(msp, 0, 0, width, depth, layers["concrete"])

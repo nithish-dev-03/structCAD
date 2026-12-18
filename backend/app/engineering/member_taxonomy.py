@@ -266,8 +266,8 @@ MEMBER_REQUIRED_FIELDS: dict[str, list[FieldSpecTuple]] = {
         ),
     ],
     "column": [
-        ("width", "Column section width or diameter (mm) is required.", ("width", "diameter")),
-        ("length", "Column section depth or diameter (mm) is required.", ("length", "diameter")),
+        ("width", "Column section width (mm) is required.", ("width",)),
+        ("length", "Column section depth (mm) is required.", ("length",)),
         ("clear_cover", "Column clear cover (mm) is required.", ("clear_cover",)),
         (
             "bottom_bar_diameter",
@@ -386,9 +386,14 @@ TASK_COMPATIBILITY_REGISTRY: dict[str, dict[str, Any]] = {
         "cad_supported": True,
     },
     "column_reinforcement_detail": {
-        "label": "Column / Pier Reinforcement Detailing",
-        "compatible_member_types": {"column", "pier"},
+        "label": "Column Reinforcement Detailing",
+        "compatible_member_types": {"column"},
         "cad_supported": True,
+    },
+    "pier_reinforcement_detail": {
+        "label": "Pier / Pier Column Reinforcement Validation",
+        "compatible_member_types": {"pier"},
+        "cad_supported": False,
     },
     "deck_slab_reinforcement_detail": {
         "label": "Deck Slab Reinforcement Validation",
@@ -879,7 +884,7 @@ def get_compatible_task_for_member_type(member_type: str) -> str | None:
         "longitudinal_girder": "beam_reinforcement_detail",
         "cross_beam": "beam_reinforcement_detail",
         "column": "column_reinforcement_detail",
-        "pier": "column_reinforcement_detail",
+        "pier": "pier_reinforcement_detail",
         "deck_slab": "deck_slab_reinforcement_detail",
         "pile_cap": "pile_cap_reinforcement_detail",
         "bored_pile": "bored_pile_reinforcement_detail",

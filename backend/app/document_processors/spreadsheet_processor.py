@@ -18,6 +18,8 @@ from app.engineering.member_taxonomy import normalize_member_type
 
 MEMBER_HEADERS = {"member", "member_id", "footing", "footing_id", "mark", "id", "element"}
 TYPE_HEADERS = {"member_type", "type", "element_type", "category"}
+NOTE_HEADERS = {"validation_note", "ga_ref_status", "status", "notes", "remarks"}
+NON_DESIGN_MATRIX_HEADERS = {"test_id", "expected_finding", "expected_gate_state", "conflict_id"}
 
 HEADER_FIELD_MAP = {
     "width": ("width", "mm"),
@@ -140,15 +142,28 @@ def _rows_to_candidates(
 
     header_idx = _find_header_row_idx(rows)
     headers = [_normalize_header(col) for col in rows[header_idx]]
-    candidates: list[CandidateExtraction] = []
     text_lines: list[str] = [
         ", ".join(str(c or "").strip() for c in row if c is not None and str(c).strip())
         for row in rows[: header_idx + 1]
         if any(c is not None and str(c).strip() for c in row)
     ]
 
+    # Do not extract software test matrices or control tables as structural member designs
+    is_non_design_matrix = (
+        "test_case_matrix" in source_prefix.lower()
+        or len(set(headers) & NON_DESIGN_MATRIX_HEADERS) >= 2
+    )
+    if is_non_design_matrix:
+        for row in rows[header_idx + 1 :]:
+            cleaned_cells = [str(c or "").strip() for c in row if c is not None and str(c).strip()]
+            if cleaned_cells:
+                text_lines.append(", ".join(cleaned_cells))
+        return [], "\n".join(text_lines)
+
+    candidates: list[CandidateExtraction] = []
     member_col_idx = next((idx for idx, h in enumerate(headers) if h in MEMBER_HEADERS), None)
     type_col_idx = next((idx for idx, h in enumerate(headers) if h in TYPE_HEADERS), None)
+    note_col_indices = [idx for idx, h in enumerate(headers) if h in NOTE_HEADERS]
     last_member_id: str | None = None
 
     for row_num, row in enumerate(rows[header_idx + 1 :], start=header_idx + 2):
@@ -187,6 +202,12 @@ def _rows_to_candidates(
             else (raw_member_type or _infer_member_type(member_id, source_prefix))
         )
 
+        row_notes = " | ".join(
+            str(row[i]).strip()
+            for i in note_col_indices
+            if i < len(row) and row[i] is not None and str(row[i]).strip()
+        )
+
         for col_idx, header in enumerate(headers):
             if col_idx >= len(row) or header not in HEADER_FIELD_MAP:
                 continue
@@ -195,15 +216,20 @@ def _rows_to_candidates(
                 continue
             raw_canonical, default_unit = HEADER_FIELD_MAP[header]
             canonical_field = _resolve_context_field(raw_canonical, member_type)
+            orig_parts = [str(val).strip()]
+            if raw_member_type:
+                orig_parts[0] = f"{raw_member_type}={orig_parts[0]}"
+            if row_notes and row_notes.upper() != "OK":
+                orig_parts.append(row_notes)
             candidates.append(
                 CandidateExtraction(
-                    member_id=member_id,
+                    member_id=member_id.strip().upper() if member_id else None,
                     member_type=member_type,
                     field_name=canonical_field,
                     field_value=str(val).strip(),
                     unit=default_unit,
                     source_reference=f"{source_prefix}:row={row_num}:col={header}",
-                    original_text=f"{raw_member_type or ''}={val}".strip("=") if raw_member_type else str(val).strip(),
+                    original_text=" | ".join(orig_parts),
                     extraction_method="deterministic_parser",
                     confidence=1.0,
                     is_inferred=False,
@@ -309,11 +335,12 @@ class ExcelProcessor(DocumentProcessor):
                         )
 
         combined_text = "\n\n".join(all_text)
-        category_hint = (
-            "bar_bending_schedule"
-            if "bar bending" in combined_text.lower() or "bbs" in filename.lower()
-            else "spreadsheet"
-        )
+        if "test_case_matrix" in filename.lower() or "expected_gate_state" in combined_text.lower():
+            category_hint = "non_design_reference"
+        elif "bar bending" in combined_text.lower() or "bbs" in filename.lower():
+            category_hint = "bar_bending_schedule"
+        else:
+            category_hint = "spreadsheet"
         return ParsedDocumentResult(
             parser_used=parser,
             support_level="full",
@@ -338,9 +365,18 @@ class CSVProcessor(DocumentProcessor):
             parser_used="csv_stdlib",
             support_level="full",
             processing_status="parsed",
-            category_hint="bar_bending_schedule"
-            if "bar_mark" in text.lower() or "bbs" in filename.lower()
-            else "spreadsheet",
+            category_hint=(
+                "non_design_reference"
+                if (
+                    "test_case_matrix" in filename.lower()
+                    or "expected_gate_state" in text.lower()
+                )
+                else (
+                    "bar_bending_schedule"
+                    if "bar_mark" in text.lower() or "bbs" in filename.lower()
+                    else "spreadsheet"
+                )
+            ),
             extracted_text=text,
             chunks=chunks,
             structured_candidates=candidates,

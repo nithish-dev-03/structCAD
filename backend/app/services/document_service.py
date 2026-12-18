@@ -158,7 +158,23 @@ class DocumentService:
                         content=chunk.content,
                     )
                 )
+        existing_keys: set[tuple[str | None, str, str | None, str | None]] = set()
+        existing_rows = (
+            await db.scalars(
+                select(ExtractedRecord).where(
+                    ExtractedRecord.project_id == project_id,
+                    ExtractedRecord.document_id == document_id,
+                )
+            )
+        ).all()
+        for er in existing_rows:
+            existing_keys.add((er.member_id, er.field_name, er.field_value, er.source_reference))
+
         for cand in parsed.structured_candidates:
+            key = (cand.member_id, cand.field_name, cand.field_value, cand.source_reference)
+            if key in existing_keys:
+                continue
+            existing_keys.add(key)
             db.add(
                 ExtractedRecord(
                     project_id=project_id,

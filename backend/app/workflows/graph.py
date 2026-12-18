@@ -1,9 +1,10 @@
 import asyncio
+import hashlib
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command, interrupt
 from sqlalchemy import select
@@ -12,14 +13,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.security import safe_resolve_path
 from app.document_processors.base import ParsedDocumentResult
-from app.document_processors.classifier import DocumentClassifier, GeminiDocumentClassifier
+from app.document_processors.classifier import (
+    DocumentClassifier,
+    GeminiDocumentClassifier,
+    is_non_design_reference_doc,
+)
 from app.document_processors.registry import ProcessorRegistry
 from app.embeddings.vector_store import ProjectVectorStore
 from app.extraction.service import StructuralExtractor, get_default_extractor
-from app.models.engineering import ExtractedRecord
+from app.models.engineering import ExtractedRecord, StructuralMember
 from app.models.project import Document, Project
 from app.models.workflow import ProcessingJob, WorkflowCheckpoint
+from app.services.audit_service import record_audit_log
 from app.validation.rules import run_deterministic_validation
+from app.workflows.checkpointer import DatabaseCheckpointSaver
 
 
 class WorkflowState(TypedDict, total=False):
@@ -33,6 +40,7 @@ class WorkflowState(TypedDict, total=False):
     ai_insights: list[dict[str, Any]]
     retrieved_references: list[dict[str, Any]]
     validation_status: str
+    validation_fingerprint: str
     conflict_count: int
     missing_count: int
     unverified_count: int
@@ -40,6 +48,133 @@ class WorkflowState(TypedDict, total=False):
     human_action: str | None
     stage: str
     logs: list[dict[str, Any]]
+
+
+async def compute_validation_fingerprint(
+    db: AsyncSession, *, project_id: str, owner_id: str, task_type: str
+) -> str:
+    """Compute a deterministic fingerprint over all engineering records & classifications."""
+    recs = (
+        await db.scalars(
+            select(ExtractedRecord)
+            .where(
+                ExtractedRecord.project_id == project_id,
+                ExtractedRecord.owner_id == owner_id,
+            )
+            .order_by(ExtractedRecord.id.asc())
+        )
+    ).all()
+    members = (
+        await db.scalars(
+            select(StructuralMember)
+            .where(
+                StructuralMember.project_id == project_id,
+                StructuralMember.owner_id == owner_id,
+            )
+            .order_by(StructuralMember.member_code.asc())
+        )
+    ).all()
+    payload = {
+        "task_type": task_type,
+        "records": [
+            (
+                r.id,
+                r.member_id,
+                r.member_type,
+                r.field_name,
+                r.field_value,
+                r.unit,
+                r.verification_status,
+                r.notes,
+            )
+            for r in recs
+        ],
+        "members": [(m.member_code, m.member_type, m.approval_status) for m in members],
+    }
+    raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+async def apply_conflict_resolution(
+    db: AsyncSession,
+    *,
+    project_id: str,
+    owner_id: str,
+    actor_email: str,
+    selected_record_id: str,
+    rejected_record_ids: list[str] | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """Resolve an engineering conflict explicitly while preserving rejected alternatives & audit trail."""
+    selected = await db.scalar(
+        select(ExtractedRecord).where(
+            ExtractedRecord.id == selected_record_id,
+            ExtractedRecord.project_id == project_id,
+            ExtractedRecord.owner_id == owner_id,
+        )
+    )
+    if selected is None:
+        raise ValueError(f"Selected record '{selected_record_id}' was not found in project.")
+
+    ts = datetime.now(timezone.utc).isoformat()
+    note_suffix = f" Note: {notes}" if notes else ""
+    existing_note = f"{selected.notes} | " if selected.notes else ""
+    selected.verification_status = "verified"
+    selected.notes = f"{existing_note}Resolved: selected by {actor_email} at {ts}.{note_suffix}"
+
+    if rejected_record_ids:
+        siblings = (
+            await db.scalars(
+                select(ExtractedRecord).where(
+                    ExtractedRecord.id.in_(rejected_record_ids),
+                    ExtractedRecord.project_id == project_id,
+                    ExtractedRecord.owner_id == owner_id,
+                    ExtractedRecord.id != selected_record_id,
+                )
+            )
+        ).all()
+    else:
+        siblings = (
+            await db.scalars(
+                select(ExtractedRecord).where(
+                    ExtractedRecord.project_id == project_id,
+                    ExtractedRecord.owner_id == owner_id,
+                    ExtractedRecord.member_id == selected.member_id,
+                    ExtractedRecord.field_name == selected.field_name,
+                    ExtractedRecord.id != selected_record_id,
+                    ExtractedRecord.verification_status != "rejected",
+                )
+            )
+        ).all()
+
+    rejected_ids: list[str] = []
+    for sib in siblings:
+        sib.verification_status = "rejected"
+        sib_note = f"{sib.notes} | " if sib.notes else ""
+        sib.notes = (
+            f"{sib_note}Rejected by {actor_email} at {ts} in favor of {selected_record_id}.{note_suffix}"
+        )
+        rejected_ids.append(sib.id)
+
+    await record_audit_log(
+        db,
+        user_id=owner_id,
+        project_id=project_id,
+        action="CONFLICT_RESOLVED",
+        resource_type="extracted_record",
+        resource_id=selected.id,
+        details=(
+            f"Resolved {selected.member_id}.{selected.field_name}={selected.field_value} {selected.unit or ''} "
+            f"(selected={selected.id}, rejected={rejected_ids}){note_suffix}"
+        ),
+    )
+    return {
+        "selected_record_id": selected.id,
+        "rejected_record_ids": rejected_ids,
+        "member_id": selected.member_id,
+        "field_name": selected.field_name,
+        "resolved_at": ts,
+    }
 
 
 def _build_ai_summary_message(
@@ -98,7 +233,7 @@ def _append_log(state: WorkflowState, stage: str, message: str, level: str = "in
     return logs
 
 
-_WORKFLOW_CHECKPOINTER = InMemorySaver()
+_WORKFLOW_CHECKPOINTER = DatabaseCheckpointSaver()
 
 
 class StructuralWorkflowRunner:
@@ -328,6 +463,64 @@ class StructuralWorkflowRunner:
         total_docs = max(len(docs), 1)
         logs = list(state.get("logs", []))
         for idx, doc in enumerate(docs, start=1):
+            if is_non_design_reference_doc(doc.filename, doc.extracted_text, doc.category):
+                ai_insights.append(
+                    {
+                        "document_id": doc.id,
+                        "filename": doc.filename,
+                        "detected_document_type": "non_design_reference",
+                        "summary": f"Skipped structural member extraction for '{doc.filename}' (non-design test matrix / dictionary / instructions).",
+                        "annotations": [],
+                        "missing_fields": [],
+                        "extracted_count": 0,
+                    }
+                )
+                continue
+
+            # Sync deterministic structured_candidates cleanly for spreadsheets/SDI if not yet persisted
+            try:
+                file_path = safe_resolve_path(get_settings().upload_path, Path(doc.storage_key).name)
+            except ValueError:
+                file_path = None
+            doc_created = 0
+            if file_path is not None and file_path.exists():
+                parsed_det, _ = await asyncio.to_thread(
+                    self.registry.process_file, file_path, doc.filename
+                )
+                for cand in parsed_det.structured_candidates:
+                    existing_det = await self.db.scalar(
+                        select(ExtractedRecord).where(
+                            ExtractedRecord.project_id == state["project_id"],
+                            ExtractedRecord.document_id == doc.id,
+                            ExtractedRecord.member_id == cand.member_id,
+                            ExtractedRecord.field_name == cand.field_name,
+                            ExtractedRecord.field_value == cand.field_value,
+                            ExtractedRecord.source_reference == cand.source_reference,
+                        )
+                    )
+                    if existing_det:
+                        continue
+                    self.db.add(
+                        ExtractedRecord(
+                            project_id=state["project_id"],
+                            owner_id=state["owner_id"],
+                            document_id=doc.id,
+                            member_id=cand.member_id,
+                            member_type=cand.member_type,
+                            field_name=cand.field_name,
+                            field_value=cand.field_value,
+                            unit=cand.unit,
+                            source_reference=cand.source_reference,
+                            original_text=cand.original_text,
+                            extraction_method=cand.extraction_method,
+                            confidence=cand.confidence,
+                            verification_status="unverified",
+                            is_inferred=cand.is_inferred,
+                        )
+                    )
+                    created += 1
+                    doc_created += 1
+
             if not doc.extracted_text or not doc.extracted_text.strip():
                 continue
             # Update progress before external LLM call so UI polling shows active document progress
@@ -350,9 +543,8 @@ class StructuralWorkflowRunner:
             # Re-verify project/document still exist after external LLM call before inserting records
             if await self.db.get(Document, doc.id) is None:
                 continue
-            doc_created = 0
             for item in structured.items:
-                # Avoid duplicating exact same deterministic record from same document
+                src_ref = item.source_reference or doc.filename
                 existing = await self.db.scalar(
                     select(ExtractedRecord).where(
                         ExtractedRecord.project_id == state["project_id"],
@@ -360,6 +552,7 @@ class StructuralWorkflowRunner:
                         ExtractedRecord.member_id == item.member_id,
                         ExtractedRecord.field_name == item.field_name,
                         ExtractedRecord.field_value == item.field_value,
+                        ExtractedRecord.source_reference == src_ref,
                     )
                 )
                 if existing:
@@ -374,7 +567,7 @@ class StructuralWorkflowRunner:
                         field_name=item.field_name,
                         field_value=item.field_value,
                         unit=item.unit,
-                        source_reference=item.source_reference or doc.filename,
+                        source_reference=src_ref,
                         original_text=item.original_text,
                         extraction_method="ai_structured_extraction",
                         confidence=item.confidence,
@@ -450,6 +643,12 @@ class StructuralWorkflowRunner:
             owner_id=state["owner_id"],
             task_type=state["task_type"],
         )
+        fingerprint = await compute_validation_fingerprint(
+            self.db,
+            project_id=state["project_id"],
+            owner_id=state["owner_id"],
+            task_type=state["task_type"],
+        )
         overall = summary["overall_status"]
         missing_count = len(summary["missing_items"])
         conflict_count = summary["conflict_count"]
@@ -462,6 +661,7 @@ class StructuralWorkflowRunner:
         next_state = {
             **state,
             "validation_status": overall,
+            "validation_fingerprint": fingerprint,
             "missing_count": missing_count,
             "conflict_count": conflict_count,
             "unverified_count": unverified_count,
@@ -486,6 +686,8 @@ class StructuralWorkflowRunner:
         unverified_count = state.get("unverified_count", 0)
         return {
             "validation_status": validation_status,
+            "validation_fingerprint": state.get("validation_fingerprint"),
+            "resume_no_change": False,
             "missing_count": missing_count,
             "conflict_count": conflict_count,
             "unverified_count": unverified_count,
@@ -589,8 +791,194 @@ class StructuralWorkflowRunner:
         assert job is not None
         return job
 
-    async def resume(self, *, job: ProcessingJob, action: str, notes: str | None = None) -> ProcessingJob:
-        """Resume an interrupted workflow job from LangGraph checkpoint or durable DB state."""
+    async def resume(
+        self,
+        *,
+        job: ProcessingJob,
+        action: str,
+        notes: str | None = None,
+        actor_email: str = "engineer",
+        selected_record_id: str | None = None,
+        rejected_record_ids: list[str] | None = None,
+        record_ids: list[str] | None = None,
+    ) -> ProcessingJob:
+        """Resume an interrupted workflow job from durable LangGraph checkpoint with change & action validation."""
+        # Handle explicit pause / cancel without spurious validation loops
+        if action == "pause":
+            logs = list(job.logs or [])
+            logs.append(
+                {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "stage": "human_review_gate",
+                    "level": "info",
+                    "message": f"Workflow explicitly paused by {actor_email} (notes={notes or 'none'}).",
+                }
+            )
+            job.logs = logs
+            job.status = "waiting_for_review"
+            job.requires_human_action = True
+            await record_audit_log(
+                self.db,
+                user_id=job.owner_id,
+                project_id=job.project_id,
+                action="WORKFLOW_PAUSED",
+                resource_type="processing_job",
+                resource_id=job.id,
+                details=f"Paused by {actor_email}: {notes or 'none'}",
+            )
+            await self.db.commit()
+            await self.db.refresh(job)
+            return job
+
+        if action == "cancel":
+            logs = list(job.logs or [])
+            logs.append(
+                {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "stage": "cancel",
+                    "level": "warning",
+                    "message": f"Workflow cancelled by {actor_email} (notes={notes or 'none'}).",
+                }
+            )
+            job.logs = logs
+            job.status = "cancelled"
+            job.requires_human_action = False
+            await record_audit_log(
+                self.db,
+                user_id=job.owner_id,
+                project_id=job.project_id,
+                action="WORKFLOW_CANCELLED",
+                resource_type="processing_job",
+                resource_id=job.id,
+                details=f"Cancelled by {actor_email}: {notes or 'none'}",
+            )
+            await self.db.commit()
+            await self.db.refresh(job)
+            return job
+
+        # Execute explicit record/conflict review mutations if requested
+        mutated_records = False
+        if action == "resolve_conflict":
+            if not selected_record_id:
+                raise ValueError("resolve_conflict requires 'selected_record_id'.")
+            await apply_conflict_resolution(
+                self.db,
+                project_id=job.project_id,
+                owner_id=job.owner_id,
+                actor_email=actor_email,
+                selected_record_id=selected_record_id,
+                rejected_record_ids=rejected_record_ids,
+                notes=notes,
+            )
+            mutated_records = True
+        elif action == "verify_record":
+            target_ids = record_ids or ([selected_record_id] if selected_record_id else [])
+            if not target_ids:
+                raise ValueError("verify_record requires 'record_ids' or 'selected_record_id'.")
+            rows = (
+                await self.db.scalars(
+                    select(ExtractedRecord).where(
+                        ExtractedRecord.id.in_(target_ids),
+                        ExtractedRecord.project_id == job.project_id,
+                        ExtractedRecord.owner_id == job.owner_id,
+                    )
+                )
+            ).all()
+            ts = datetime.now(timezone.utc).isoformat()
+            for r in rows:
+                r.verification_status = "verified"
+                if notes:
+                    r.notes = f"{r.notes} | Verified by {actor_email} at {ts}: {notes}" if r.notes else f"Verified by {actor_email} at {ts}: {notes}"
+            await record_audit_log(
+                self.db,
+                user_id=job.owner_id,
+                project_id=job.project_id,
+                action="WORKFLOW_RECORDS_VERIFIED",
+                resource_type="processing_job",
+                resource_id=job.id,
+                details=f"Verified {len(rows)} record(s) by {actor_email}",
+            )
+            mutated_records = bool(rows)
+        elif action == "reject_record":
+            target_ids = record_ids or rejected_record_ids or ([selected_record_id] if selected_record_id else [])
+            if not target_ids:
+                raise ValueError("reject_record requires 'record_ids' or 'rejected_record_ids'.")
+            rows = (
+                await self.db.scalars(
+                    select(ExtractedRecord).where(
+                        ExtractedRecord.id.in_(target_ids),
+                        ExtractedRecord.project_id == job.project_id,
+                        ExtractedRecord.owner_id == job.owner_id,
+                    )
+                )
+            ).all()
+            ts = datetime.now(timezone.utc).isoformat()
+            for r in rows:
+                r.verification_status = "rejected"
+                r.notes = (
+                    f"{r.notes} | Rejected by {actor_email} at {ts}: {notes or 'rejected during review'}"
+                    if r.notes
+                    else f"Rejected by {actor_email} at {ts}: {notes or 'rejected during review'}"
+                )
+            await record_audit_log(
+                self.db,
+                user_id=job.owner_id,
+                project_id=job.project_id,
+                action="WORKFLOW_RECORDS_REJECTED",
+                resource_type="processing_job",
+                resource_id=job.id,
+                details=f"Rejected {len(rows)} record(s) by {actor_email}",
+            )
+            mutated_records = bool(rows)
+
+        if mutated_records:
+            await self.db.commit()
+
+        # Prevent misleading no-op resume cycles when nothing changed since interrupt
+        prev_summary = dict(job.result_summary or {})
+        prev_fp = prev_summary.get("validation_fingerprint")
+        current_fp = await compute_validation_fingerprint(
+            self.db,
+            project_id=job.project_id,
+            owner_id=job.owner_id,
+            task_type=job.task_type,
+        )
+        if (
+            not mutated_records
+            and action in {"continue", "recheck"}
+            and prev_fp is not None
+            and current_fp == prev_fp
+            and prev_summary.get("validation_status") not in {"Ready for Generation", "Complete"}
+        ):
+            logs = list(job.logs or [])
+            logs.append(
+                {
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "stage": "human_review_gate",
+                    "level": "warning",
+                    "message": (
+                        f"Recheck requested by {actor_email} with no changes to records, conflicts, or classifications. "
+                        "Workflow remains paused until blocking items are resolved."
+                    ),
+                }
+            )
+            job.logs = logs
+            job.status = "waiting_for_review"
+            job.current_stage = "human_review_gate"
+            job.progress_percent = 92
+            job.requires_human_action = True
+            job.result_summary = {
+                **prev_summary,
+                "resume_no_change": True,
+                "ai_summary_message": (
+                    "No records, verifications, or classifications changed since pause. "
+                    + str(prev_summary.get("ai_summary_message") or "Resolve remaining issues before resuming.")
+                ),
+            }
+            await self.db.commit()
+            await self.db.refresh(job)
+            return job
+
         compiled = self.build_graph()
         config = {"configurable": {"thread_id": f"job-{job.id}"}}
         state_snap = await compiled.aget_state(config)
@@ -603,8 +991,14 @@ class StructuralWorkflowRunner:
             await self.db.refresh(job)
             return job
 
-        # Durable DB fallback when process restarted since original interrupt
+        # Fallback only if thread checkpoint has not been initialized yet
         summary = await run_deterministic_validation(
+            self.db,
+            project_id=job.project_id,
+            owner_id=job.owner_id,
+            task_type=job.task_type,
+        )
+        new_fp = await compute_validation_fingerprint(
             self.db,
             project_id=job.project_id,
             owner_id=job.owner_id,
@@ -616,7 +1010,7 @@ class StructuralWorkflowRunner:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "stage": "resume",
                 "level": "info",
-                "message": f"Resumed by engineer (action={action}, notes={notes or 'none'}). Status={summary['overall_status']}.",
+                "message": f"Resumed by {actor_email} (action={action}, notes={notes or 'none'}). Status={summary['overall_status']}.",
             }
         )
         job.logs = logs
@@ -630,13 +1024,14 @@ class StructuralWorkflowRunner:
             job.current_stage = "human_review_gate"
             job.progress_percent = 92
             job.requires_human_action = True
-        prev_summary = dict(job.result_summary or {})
         missing_count = len(summary["missing_items"])
         conflict_count = summary["conflict_count"]
         unverified_count = summary["unverified_count"]
         job.result_summary = {
             **prev_summary,
             "validation_status": summary["overall_status"],
+            "validation_fingerprint": new_fp,
+            "resume_no_change": False,
             "missing_count": missing_count,
             "conflict_count": conflict_count,
             "unverified_count": unverified_count,

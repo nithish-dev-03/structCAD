@@ -208,6 +208,25 @@ export const workflowService = {
         body: JSON.stringify(payload),
       }
     ),
+
+  resolveConflict: (
+    projectId: string,
+    payload: {
+      selected_record_id: string;
+      rejected_record_ids?: string[];
+      notes?: string;
+    }
+  ) =>
+    apiRequest<{
+      selected_record_id: string;
+      rejected_record_ids: string[];
+      member_id: string | null;
+      field_name: string;
+      resolved_at: string;
+    }>(`/projects/${projectId}/conflicts/resolve`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };
 
 export const cadService = {
