@@ -80,6 +80,21 @@ def make_property_key(
     return f"{canonical_member_key}|{canonical_field}|{pos or ''}|{zone or ''}"
 
 
+def _review_lookup_key(
+    canonical_member_key: Optional[str],
+    canonical_field: str,
+    pos: Optional[str] = None,
+    zone: Optional[str] = None,
+) -> str:
+    """Case-insensitive canonical lookup key for persisted property reviews."""
+    return make_property_key(
+        (canonical_member_key or "").strip().casefold(),
+        canonical_field,
+        pos,
+        zone,
+    )
+
+
 def _format_field_label(canonical_field: str) -> str:
     if canonical_field in _FIELD_DISPLAY_LABELS:
         return _FIELD_DISPLAY_LABELS[canonical_field]
@@ -291,22 +306,44 @@ async def build_consolidated_properties(
     saved_reviews = list(
         (
             await db.scalars(
-                select(EngineeringPropertyReview).where(
+                select(EngineeringPropertyReview)
+                .where(
                     EngineeringPropertyReview.project_id == project_id,
                     EngineeringPropertyReview.owner_id == owner_id,
                 )
+                .order_by(EngineeringPropertyReview.id.asc())
             )
         ).all()
     )
     reviews_by_key = {
-        make_property_key(
+        _review_lookup_key(
             r.canonical_member_key,
             r.canonical_field,
             r.reinforcement_position,
             r.reinforcement_zone,
         ): r
         for r in saved_reviews
+        if (r.canonical_member_key or "").strip()
     }
+    # Legacy review rows without a canonical key are matched explicitly by stored member_id/type/field only.
+    legacy_reviews_by_key: dict[
+        tuple[str, str, str, Optional[str], Optional[str]], EngineeringPropertyReview
+    ] = {}
+    for r in saved_reviews:
+        if (r.canonical_member_key or "").strip():
+            continue
+        legacy_type = normalize_member_type(r.member_type)
+        if legacy_type == "unknown":
+            continue
+        legacy_reviews_by_key[
+            (
+                (r.member_id or "").strip().upper(),
+                legacy_type,
+                r.canonical_field,
+                r.reinforcement_position,
+                r.reinforcement_zone,
+            )
+        ] = r
 
     buckets = _resolve_property_buckets(all_records, members_by_ckey, members_by_code, doc_texts)
 
@@ -352,7 +389,19 @@ async def build_consolidated_properties(
             grouped.items(), key=lambda kv: (kv[0][0], kv[0][1] or "", kv[0][2] or "")
         ):
             prop_key = make_property_key(ckey, c_field, pos, zone)
-            saved_rev = reviews_by_key.get(prop_key)
+            saved_rev = reviews_by_key.get(
+                _review_lookup_key(ckey, c_field, pos, zone)
+            )
+            if saved_rev is None:
+                saved_rev = legacy_reviews_by_key.get(
+                    (
+                        (member_id or "").strip().upper(),
+                        normalize_member_type(member_type),
+                        c_field,
+                        pos,
+                        zone,
+                    )
+                )
 
             # Evaluate each observation against normalized value and provenance uniqueness
             parsed_entries: list[tuple[ExtractedRecord, str, Optional[str], Optional[str], str]] = []
@@ -466,57 +515,90 @@ async def build_consolidated_properties(
             cons_value = cons_rec.field_value
             cons_unit = cons_rec.unit or cons_norm_unit
 
-            # Determine effective review_status
+            # Determine effective review_status from canonical review + active observations
             if saved_rev is not None:
                 rev_dt = _as_utc(saved_rev.reviewed_at)
+                reviewed_val = (
+                    saved_rev.corrected_value
+                    if saved_rev.corrected_value is not None
+                    else saved_rev.consolidated_value
+                )
+                reviewed_unit = (
+                    saved_rev.corrected_unit
+                    if saved_rev.corrected_value is not None
+                    else saved_rev.consolidated_unit
+                )
+                reviewed_comp = (
+                    _compute_comparable_value(
+                        c_field, reviewed_val, reviewed_unit, project_default_units
+                    )[0]
+                    if reviewed_val is not None and str(reviewed_val).strip()
+                    else ""
+                )
                 newer_disagree = any(
                     (_as_utc(r.created_at) or datetime.min.replace(tzinfo=timezone.utc))
                     > (rev_dt or datetime.min.replace(tzinfo=timezone.utc))
                     and _compute_comparable_value(
                         c_field, r.field_value, r.unit, project_default_units
                     )[0]
-                    != _compute_comparable_value(
-                        c_field,
-                        saved_rev.corrected_value or saved_rev.consolidated_value,
-                        saved_rev.corrected_unit or saved_rev.consolidated_unit,
-                        project_default_units,
-                    )[0]
+                    != reviewed_comp
                     for r, _, _, _, _ in active_entries
                 )
-                if saved_rev.review_status == "verified" and newer_disagree:
-                    eff_status = "conflict"
+                has_effective_verified_evidence = bool(reviewed_comp) and any(
+                    r.verification_status in ELIGIBLE_VERIFICATION_STATUSES
+                    and not r.is_inferred
+                    and comp_key == reviewed_comp
+                    for r, comp_key, _, _, _ in active_entries
+                )
+                if saved_rev.review_status == "verified":
+                    if newer_disagree or raw_has_conflict:
+                        eff_status = "conflict"
+                    elif has_effective_verified_evidence:
+                        eff_status = "verified"
+                    else:
+                        eff_status = "unverified"
                 else:
                     eff_status = saved_rev.review_status
-                if saved_rev.corrected_value is not None:
-                    cons_value = saved_rev.corrected_value
-                    cons_unit = saved_rev.corrected_unit
-                    _, cons_norm_val, cons_norm_unit = _compute_comparable_value(
-                        c_field, cons_value, cons_unit, project_default_units
-                    )
-                elif saved_rev.consolidated_value is not None:
-                    cons_value = saved_rev.consolidated_value
-                    cons_unit = saved_rev.consolidated_unit
-                    _, cons_norm_val, cons_norm_unit = _compute_comparable_value(
-                        c_field, cons_value, cons_unit, project_default_units
-                    )
+            elif raw_has_conflict:
+                eff_status = "conflict"
+            elif active_entries and any(
+                r.verification_status == "needs_clarification" for r, _, _, _, _ in active_entries
+            ):
+                eff_status = "needs_clarification"
+            elif not active_entries and all(r.verification_status == "rejected" for r in recs):
+                eff_status = "rejected"
+            elif any(
+                r.verification_status in ELIGIBLE_VERIFICATION_STATUSES and not r.is_inferred
+                for r, _, _, _, _ in active_entries
+            ):
+                eff_status = "verified"
             else:
-                if raw_has_conflict:
-                    eff_status = "conflict"
-                elif active_entries and any(
-                    r.verification_status == "needs_clarification" for r, _, _, _, _ in active_entries
-                ):
-                    eff_status = "needs_clarification"
-                elif not active_entries and all(
-                    r.verification_status == "rejected" for r in recs
-                ):
-                    eff_status = "rejected"
-                elif active_entries and all(
-                    r.verification_status in ELIGIBLE_VERIFICATION_STATUSES and not r.is_inferred
-                    for r, _, _, _, _ in active_entries
-                ):
-                    eff_status = "verified"
-                else:
-                    eff_status = "unverified"
+                eff_status = "unverified"
+
+            # Corrected / selected review values are authoritative only while review + evidence are verified.
+            if (
+                saved_rev is not None
+                and saved_rev.review_status == "verified"
+                and eff_status == "verified"
+                and saved_rev.corrected_value is not None
+            ):
+                cons_value = saved_rev.corrected_value
+                cons_unit = saved_rev.corrected_unit
+                _, cons_norm_val, cons_norm_unit = _compute_comparable_value(
+                    c_field, cons_value, cons_unit, project_default_units
+                )
+            elif (
+                saved_rev is not None
+                and saved_rev.review_status == "verified"
+                and eff_status == "verified"
+                and saved_rev.corrected_value is None
+                and saved_rev.consolidated_value is not None
+            ):
+                cons_value = saved_rev.consolidated_value
+                cons_unit = saved_rev.consolidated_unit
+                _, cons_norm_val, cons_norm_unit = _compute_comparable_value(
+                    c_field, cons_value, cons_unit, project_default_units
+                )
 
             has_conflict_effective = eff_status == "conflict" or (
                 raw_has_conflict and eff_status != "verified" and eff_status != "rejected"
@@ -774,6 +856,30 @@ async def list_consolidated_properties_paginated(
     return items, pagination, metrics
 
 
+def _validated_comparable_key(
+    field_name: str,
+    field_value: Optional[str],
+    unit: Optional[str],
+    project_default_units: str,
+) -> Optional[str]:
+    """Return a normalized comparable key only for non-empty, parseable evidence values."""
+    raw = (field_value or "").strip()
+    if not raw:
+        return None
+    if field_name in DIMENSIONAL_FIELDS or field_name == "bbs_bar_diameter":
+        mm_val, _, err = parse_dimensional_value_to_mm(
+            raw, unit, project_default_units=project_default_units, field_name=field_name
+        )
+        if err is not None or mm_val is None:
+            return None
+    elif field_name in COUNT_FIELDS:
+        cnt_val, err = parse_count_value(raw, unit, field_name=field_name)
+        if err is not None or cnt_val is None:
+            return None
+    key = _compute_comparable_value(field_name, raw, unit, project_default_units)[0]
+    return key or None
+
+
 async def _apply_single_property_review(
     db: AsyncSession,
     *,
@@ -807,23 +913,36 @@ async def _apply_single_property_review(
             EngineeringPropertyReview.reinforcement_zone == zone,
         )
     )
+    legacy_review: Optional[EngineeringPropertyReview] = None
     if existing is None:
-        existing = EngineeringPropertyReview(
-            project_id=project_id,
-            owner_id=owner_id,
-            canonical_member_key=ckey,
-            member_id=prop["member_id"],
-            member_type=prop["member_type"],
-            canonical_field=cfield,
-            reinforcement_position=pos,
-            reinforcement_zone=zone,
-            consolidated_value=prop["consolidated_value"],
-            consolidated_unit=prop["consolidated_unit"],
-        )
-        db.add(existing)
+        candidate_reviews = (
+            await db.scalars(
+                select(EngineeringPropertyReview)
+                .where(
+                    EngineeringPropertyReview.project_id == project_id,
+                    EngineeringPropertyReview.owner_id == owner_id,
+                    EngineeringPropertyReview.canonical_field == cfield,
+                    EngineeringPropertyReview.reinforcement_position == pos,
+                    EngineeringPropertyReview.reinforcement_zone == zone,
+                )
+                .order_by(EngineeringPropertyReview.id.asc())
+            )
+        ).all()
+        target_type = normalize_member_type(prop["member_type"])
+        target_mid = (prop["member_id"] or "").strip().upper()
+        for candidate in candidate_reviews:
+            if (candidate.canonical_member_key or "").strip():
+                continue
+            if (
+                (candidate.member_id or "").strip().upper() == target_mid
+                and normalize_member_type(candidate.member_type) == target_type
+                and target_type != "unknown"
+            ):
+                legacy_review = candidate
+                break
 
-    rec_ids = [ev["record_id"] for ev in prop["evidence_records"]]
-    db_records = list(
+    rec_ids = list(dict.fromkeys(ev["record_id"] for ev in prop["evidence_records"]))
+    loaded_records = list(
         (
             await db.scalars(
                 select(ExtractedRecord).where(
@@ -834,7 +953,31 @@ async def _apply_single_property_review(
             )
         ).all()
     ) if rec_ids else []
+    records_by_id = {rec.id: rec for rec in loaded_records}
+    db_records = [records_by_id[rid] for rid in rec_ids if rid in records_by_id]
     updated_evidence = 0
+
+    def _ensure_review() -> EngineeringPropertyReview:
+        nonlocal existing
+        if existing is None:
+            if legacy_review is not None:
+                existing = legacy_review
+                existing.canonical_member_key = ckey
+            else:
+                existing = EngineeringPropertyReview(
+                    project_id=project_id,
+                    owner_id=owner_id,
+                    canonical_member_key=ckey,
+                    member_id=prop["member_id"],
+                    member_type=prop["member_type"],
+                    canonical_field=cfield,
+                    reinforcement_position=pos,
+                    reinforcement_zone=zone,
+                    consolidated_value=prop["consolidated_value"],
+                    consolidated_unit=prop["consolidated_unit"],
+                )
+                db.add(existing)
+        return existing
 
     project = await ProjectRepository.get_owned(db, project_id, owner_id)
     proj_units = project.default_units if project else "mm"
@@ -858,6 +1001,12 @@ async def _apply_single_property_review(
 
         clean_val = str(corrected_value).strip()
         clean_unit = (corrected_unit if corrected_unit is not None else prop["consolidated_unit"]) or None
+        if _validated_comparable_key(cfield, clean_val, clean_unit, proj_units) is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="corrected_value/unit is not a valid normalized value for this engineering property.",
+            )
+        existing = _ensure_review()
         existing.review_status = "verified"
         existing.corrected_value = clean_val
         existing.corrected_unit = clean_unit
@@ -870,7 +1019,7 @@ async def _apply_single_property_review(
         existing.reviewed_at = now
         existing.review_notes = notes or reason.strip()
 
-        # Preserve every historical record (mark superseded values rejected instead of deleting)
+        # Preserve every historical record (mark active rows rejected; never rewrite rejected history)
         for rec in db_records:
             if rec.verification_status != "rejected":
                 rec.verification_status = "rejected"
@@ -880,9 +1029,7 @@ async def _apply_single_property_review(
                 rec.review_reason = f"Superseded by engineer correction: {reason.strip()}"
                 updated_evidence += 1
 
-        comp_k, norm_v, norm_u = _compute_comparable_value(
-            cfield, clean_val, clean_unit, proj_units
-        )
+        _, norm_v, norm_u = _compute_comparable_value(cfield, clean_val, clean_unit, proj_units)
         correction_rec = ExtractedRecord(
             project_id=project_id,
             owner_id=owner_id,
@@ -917,46 +1064,229 @@ async def _apply_single_property_review(
         return existing, updated_evidence
 
     if action == "verify":
-        chosen_ids = list(selected_evidence_ids or [])
-        if prop["has_conflict"] and not chosen_ids and not selected_value:
+        chosen_ids = [str(rid).strip() for rid in (selected_evidence_ids or [])]
+        if any(not rid for rid in chosen_ids):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=(
-                    f"Property '{prop['member_id']}.{cfield}' has conflicting observations "
-                    f"({', '.join(prop['distinct_values'])}). Select a winning value or use Correct Value."
-                ),
+                detail="selected_evidence_ids must contain non-empty evidence IDs.",
             )
-        target_val = selected_value if selected_value is not None else prop["consolidated_value"]
-        target_unit = selected_unit if selected_unit is not None else prop["consolidated_unit"]
-        target_comp = _compute_comparable_value(cfield, target_val, target_unit, proj_units)[0]
+        chosen_ids = list(dict.fromkeys(chosen_ids))
+        selected_value_clean = (
+            str(selected_value).strip() if selected_value is not None else None
+        )
+        if selected_value is not None and not selected_value_clean:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="selected_value must not be blank.",
+            )
+        selected_unit_clean = (
+            str(selected_unit).strip() if selected_unit is not None else None
+        )
 
+        valid_candidates: list[tuple[ExtractedRecord, str]] = []
+        active_value_keys: set[str] = set()
+        for rec in db_records:
+            if rec.verification_status == "rejected":
+                continue
+            comp = _validated_comparable_key(cfield, rec.field_value, rec.unit, proj_units)
+            if comp is None:
+                active_value_keys.add(
+                    f"invalid:{(rec.field_value or '').strip().upper()}:"
+                    f"{(rec.unit or '').strip().lower()}"
+                )
+            else:
+                active_value_keys.add(comp)
+                if not rec.is_inferred:
+                    valid_candidates.append((rec, comp))
+        active_has_conflict = len(active_value_keys) > 1
+
+        if chosen_ids:
+            selected_pairs: list[tuple[ExtractedRecord, str]] = []
+            for rid in chosen_ids:
+                rec = records_by_id.get(rid)
+                if rec is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=(
+                            f"Selected evidence '{rid}' does not belong to canonical property "
+                            f"'{prop['member_id']}.{cfield}'."
+                        ),
+                    )
+                if rec.verification_status == "rejected":
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=(
+                            f"Selected evidence '{rid}' is historical rejected evidence and cannot be re-verified; "
+                            "use an explicit engineer correction with provenance."
+                        ),
+                    )
+                if rec.is_inferred:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=(
+                            f"Selected evidence '{rid}' is inferred and cannot be source-verified; "
+                            "confirm explicit evidence or use an engineer correction with provenance."
+                        ),
+                    )
+                if rec.field_value is None or str(rec.field_value).strip() == "":
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=f"Selected evidence '{rid}' has an empty value and cannot be verified.",
+                    )
+                comp = _validated_comparable_key(cfield, rec.field_value, rec.unit, proj_units)
+                if comp is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=f"Selected evidence '{rid}' has an invalid value or unit and cannot be verified.",
+                    )
+                selected_pairs.append((rec, comp))
+
+            comp_keys = {comp for _, comp in selected_pairs}
+            if len(comp_keys) != 1:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        "Selected evidence records disagree after normalization; "
+                        "select observations with one matching value or use Correct Value."
+                    ),
+                )
+            selected_comp = next(iter(comp_keys))
+            if selected_value is not None:
+                check_unit = (
+                    selected_unit_clean
+                    if selected_unit_clean is not None
+                    else selected_pairs[0][0].unit
+                )
+                check_comp = _validated_comparable_key(
+                    cfield, selected_value_clean, check_unit, proj_units
+                )
+                if check_comp is None or check_comp != selected_comp:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=(
+                            "selected_value/selected_unit does not match the selected evidence "
+                            "after normalization."
+                        ),
+                    )
+            elif selected_unit_clean is not None:
+                check_comp = _validated_comparable_key(
+                    cfield, selected_pairs[0][0].field_value, selected_unit_clean, proj_units
+                )
+                if check_comp is None or check_comp != selected_comp:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail="selected_unit does not match the selected evidence after normalization.",
+                    )
+            selected_records = [rec for rec, _ in selected_pairs]
+        elif selected_value_clean is not None:
+            check_unit = (
+                selected_unit_clean
+                if selected_unit_clean is not None
+                else prop["consolidated_unit"]
+            )
+            target_comp = _validated_comparable_key(
+                cfield, selected_value_clean, check_unit, proj_units
+            )
+            if target_comp is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="selected_value/selected_unit is not a valid normalized engineering value.",
+                )
+            matches = [
+                (rec, comp) for rec, comp in valid_candidates if comp == target_comp
+            ]
+            if not matches:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"selected_value '{selected_value_clean}' does not match any valid evidence "
+                        f"for canonical property '{prop['member_id']}.{cfield}'."
+                    ),
+                )
+            selected_records = [rec for rec, _ in matches]
+        else:
+            if prop["has_conflict"] or active_has_conflict:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Property '{prop['member_id']}.{cfield}' has conflicting observations "
+                        f"({', '.join(prop['distinct_values'])}). Select a winning value or use Correct Value."
+                    ),
+                )
+            check_unit = (
+                selected_unit_clean
+                if selected_unit_clean is not None
+                else prop["consolidated_unit"]
+            )
+            target_comp = _validated_comparable_key(
+                cfield, prop["consolidated_value"], check_unit, proj_units
+            )
+            if target_comp is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Property '{prop['member_id']}.{cfield}' has no valid non-empty evidence to verify."
+                    ),
+                )
+            matches = [
+                (rec, comp) for rec, comp in valid_candidates if comp == target_comp
+            ]
+            if not matches:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"Property '{prop['member_id']}.{cfield}' has no valid non-inferred evidence "
+                        "matching the consolidated value."
+                    ),
+                )
+            selected_records = [rec for rec, _ in matches]
+
+        target_val = selected_records[0].field_value
+        target_unit = selected_records[0].unit
+        selected_record_ids = {rec.id for rec in selected_records}
+        selected_comp = _validated_comparable_key(
+            cfield,
+            selected_records[0].field_value,
+            selected_records[0].unit,
+            proj_units,
+        )
+
+        existing = _ensure_review()
         accepted_ids: list[str] = []
         for rec in db_records:
-            rec_comp = _compute_comparable_value(cfield, rec.field_value, rec.unit, proj_units)[0]
-            is_selected = (rec.id in chosen_ids) if chosen_ids else (rec_comp == target_comp)
-            if is_selected:
-                if not rec.is_inferred:
-                    rec.verification_status = "verified"
-                else:
-                    rec.verification_status = "verified"
+            if rec.id in selected_record_ids:
+                rec.verification_status = "verified"
                 rec.reviewed_by_user_id = owner_id
                 rec.reviewed_by = actor_email
                 rec.reviewed_at = now
-                rec.review_reason = reason or notes or "Verified consolidated canonical property"
+                rec.review_reason = reason or notes or "Verified selected canonical property evidence"
                 accepted_ids.append(rec.id)
                 updated_evidence += 1
-            elif prop["has_conflict"] and rec.verification_status != "rejected":
-                # Conflicting alternative not chosen is marked rejected while preserving provenance
-                rec.verification_status = "rejected"
-                rec.reviewed_by_user_id = owner_id
-                rec.reviewed_by = actor_email
-                rec.reviewed_at = now
-                rec.review_reason = reason or "Superseded during conflict verification"
-                updated_evidence += 1
+            elif rec.verification_status != "rejected":
+                rec_comp = _validated_comparable_key(
+                    cfield, rec.field_value, rec.unit, proj_units
+                )
+                had_conflict = prop["has_conflict"] or active_has_conflict
+                if (
+                    had_conflict
+                    or rec_comp != selected_comp
+                    or rec.verification_status in {"conflicting", "needs_clarification"}
+                ):
+                    # Conflicting alternative not chosen is marked rejected while preserving provenance
+                    rec.verification_status = "rejected"
+                    rec.reviewed_by_user_id = owner_id
+                    rec.reviewed_by = actor_email
+                    rec.reviewed_at = now
+                    rec.review_reason = reason or "Superseded during conflict verification"
+                    updated_evidence += 1
 
         existing.review_status = "verified"
         existing.consolidated_value = target_val
         existing.consolidated_unit = target_unit
+        existing.corrected_value = None
+        existing.corrected_unit = None
+        existing.correction_reason = None
+        existing.correction_provenance = None
         existing.selected_evidence_ids = accepted_ids
         existing.reviewed_by_user_id = owner_id
         existing.reviewed_by = actor_email
@@ -971,6 +1301,7 @@ async def _apply_single_property_review(
         "reset_unverified": ("unverified", "unverified"),
     }
     prop_status, ev_status = status_map[action]
+    existing = _ensure_review()
     existing.review_status = prop_status
     existing.reviewed_by_user_id = owner_id
     existing.reviewed_by = actor_email
@@ -978,9 +1309,17 @@ async def _apply_single_property_review(
     existing.review_notes = notes or reason
     if action == "reset_unverified":
         existing.selected_evidence_ids = []
+        existing.corrected_value = None
+        existing.corrected_unit = None
+        existing.correction_reason = None
+        existing.correction_provenance = None
+        existing.consolidated_value = None
+        existing.consolidated_unit = None
 
     for rec in db_records:
-        # Never overwrite unrelated records; update only observations supporting this exact property
+        # Never overwrite historical rejected observations; update only active observations for this property.
+        if rec.verification_status == "rejected":
+            continue
         if rec.verification_status != ev_status:
             rec.verification_status = ev_status
             rec.reviewed_by_user_id = owner_id

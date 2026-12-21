@@ -84,6 +84,34 @@ MULTI_VALUE_SCHEDULE_FIELDS = {
 }
 ELIGIBLE_VERIFICATION_STATUSES = {"verified"}
 
+
+def _property_review_matches_identity(
+    review: EngineeringPropertyReview,
+    *,
+    canonical_key: Optional[str],
+    member_id: str,
+    member_type: str,
+) -> bool:
+    """Match a review to the exact canonical member identity, with a safe legacy fallback.
+
+    Legacy rows with an empty canonical_member_key are only applied when both the stored
+    member_id and normalized member_type unambiguously match the target identity. Unknown
+    or mismatched legacy rows are ignored rather than leaking across same-ID member types.
+    """
+    target_key = (canonical_key or "").strip()
+    if not target_key:
+        target_key = build_canonical_member_key(
+            member_id, member_type, extract_member_level(member_id)
+        )
+    review_key = (review.canonical_member_key or "").strip()
+    if review_key:
+        return review_key.casefold() == target_key.casefold()
+    if (review.member_id or "").strip().upper() != (member_id or "").strip().upper():
+        return False
+    review_type = normalize_member_type(review.member_type)
+    target_type = normalize_member_type(member_type)
+    return review_type != "unknown" and review_type == target_type
+
 _CONFLICT_ANNOTATION_RE = re.compile(
     r"\bCONFLICT\b\s*:|\bCONF-\d+\b|\bvs\s+expected\b|depends\s+on\s+CONF-",
     re.IGNORECASE,
@@ -1279,7 +1307,11 @@ async def check_member_cad_eligibility(
     verified_multi: dict[str, list[ExtractedRecord]] = defaultdict(list)
 
     for fname, recs in fields_map.items():
-        verified_list = [r for r in recs if r.verification_status in ELIGIBLE_VERIFICATION_STATUSES]
+        verified_list = [
+            r
+            for r in recs
+            if r.verification_status in ELIGIBLE_VERIFICATION_STATUSES and not r.is_inferred
+        ]
         if verified_list:
             # Never populate verified_fields if that field carries an unresolved conflict or unit error
             if any(c["field_name"] == fname for c in eval_res["conflicts"]):
@@ -1300,17 +1332,34 @@ async def check_member_cad_eligibility(
                 }
             )
 
+    target_canonical_key = (
+        (selected_bucket[0] if selected_bucket else None)
+        or classification.canonical_key
+        or build_canonical_member_key(
+            target_member,
+            classification.member_type,
+            classification.level or extract_member_level(target_member),
+        )
+    )
     # Enforce EngineeringPropertyReview overrides (conflict / needs_clarification / rejected)
+    # Load project/owner-scoped rows and filter by exact canonical identity below; legacy
+    # rows without a canonical key are only matched when member_id and member_type agree.
     prop_reviews = (
         await db.scalars(
             select(EngineeringPropertyReview).where(
                 EngineeringPropertyReview.project_id == project_id,
                 EngineeringPropertyReview.owner_id == owner_id,
-                EngineeringPropertyReview.member_id == target_member,
             )
         )
     ).all()
     for prev in prop_reviews:
+        if not _property_review_matches_identity(
+            prev,
+            canonical_key=target_canonical_key,
+            member_id=target_member,
+            member_type=classification.member_type,
+        ):
+            continue
         pf = prev.canonical_field
         if prev.review_status == "conflict" and not any(
             c["field_name"] == pf for c in eval_res["conflicts"]
@@ -1486,9 +1535,6 @@ async def run_deterministic_validation(
             )
         )
     ).all()
-    prop_reviews_by_member: dict[str, list[EngineeringPropertyReview]] = defaultdict(list)
-    for pr in prop_reviews_all:
-        prop_reviews_by_member[pr.member_id.strip().upper()].append(pr)
     members_by_code = {m.member_code.strip().upper(): m for m in existing_members}
     members_by_ckey = {
         (m.canonical_key or build_canonical_member_key(m.member_code, m.member_type, m.level)): m
@@ -1753,9 +1799,14 @@ async def run_deterministic_validation(
                 required_specs=member_specs,
                 project_default_units=project_default_units,
             )
-            for prev in prop_reviews_by_member.get(member_id.upper(), []):
+            for prev in prop_reviews_all:
                 pf = prev.canonical_field
-                if prev.canonical_member_key and cls_res.canonical_key and prev.canonical_member_key != cls_res.canonical_key:
+                if not _property_review_matches_identity(
+                    prev,
+                    canonical_key=cls_res.canonical_key,
+                    member_id=member_id,
+                    member_type=cls_res.member_type,
+                ):
                     continue
                 if prev.review_status == "conflict" and not any(
                     c["field_name"] == pf for c in member_eval["conflicts"]
