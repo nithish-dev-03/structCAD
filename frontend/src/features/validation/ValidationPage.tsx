@@ -134,6 +134,35 @@ export function ValidationPage() {
     },
   });
 
+  const approveAliasMutation = useMutation({
+    mutationFn: ({
+      memberId: srcId,
+      targetMemberId,
+      targetMemberType,
+      sourceEvidence,
+    }: {
+      memberId: string;
+      targetMemberId: string;
+      targetMemberType?: string;
+      sourceEvidence?: string;
+    }) =>
+      workflowService.approveMemberAlias(activeProjectId!, srcId, {
+        target_member_id: targetMemberId,
+        target_member_type: targetMemberType,
+        source_evidence: sourceEvidence,
+        notes: "Approved alias mapping in Completeness & Validation workspace",
+      }),
+    onSuccess: (updated) => {
+      queryClient.invalidateQueries({ queryKey: ["validation", activeProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["members-registry", activeProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["cad-eligibility", activeProjectId] });
+      toast.success(`Approved controlled alias mapping for ${updated.member_id}`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to approve alias mapping");
+    },
+  });
+
   const exportPdfMutation = useMutation({
     mutationFn: () => workflowService.downloadCompleteAnalysisPdf(activeProjectId!, taskType),
     onSuccess: () => {
@@ -220,18 +249,38 @@ export function ValidationPage() {
             </Card>
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-xs text-muted-foreground">Conflicts</CardTitle>
+                <CardTitle className="text-xs text-muted-foreground">Conflict Groups</CardTitle>
               </CardHeader>
-              <CardContent className="text-xl font-bold font-mono text-destructive">
-                {validation.conflict_count}
+              <CardContent>
+                <div className="text-xl font-bold font-mono text-destructive">
+                  {validation.conflict_count}
+                </div>
+                {(validation.project_conflict_groups_count !== undefined ||
+                  validation.duplicate_evidence_count !== undefined) && (
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    Project-wide: {validation.project_conflict_groups_count ?? validation.conflict_count}
+                    {" • "}
+                    Dup. ignored: {validation.duplicate_evidence_count ?? 0}
+                  </p>
+                )}
               </CardContent>
             </Card>
             <Card>
               <CardHeader className="pb-2">
                 <CardTitle className="text-xs text-muted-foreground">Awaiting Review</CardTitle>
               </CardHeader>
-              <CardContent className="text-xl font-bold font-mono text-amber-600">
-                {validation.unverified_count}
+              <CardContent>
+                <div className="text-xl font-bold font-mono text-amber-600">
+                  {validation.unverified_count}
+                </div>
+                {(validation.unverified_evidence_count !== undefined ||
+                  validation.duplicate_evidence_count !== undefined) && (
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    Evidence records: {validation.unverified_evidence_count ?? validation.unverified_count}
+                    {" • "}
+                    Dup. copies: {validation.duplicate_evidence_count ?? 0}
+                  </p>
+                )}
               </CardContent>
             </Card>
           </div>
@@ -255,9 +304,21 @@ export function ValidationPage() {
                   return (
                     <div key={item.member_id} className="space-y-2 rounded-md border p-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-mono font-semibold">
-                          {item.member_id} — {item.member_type_label} ({Math.round(item.confidence * 100)}% conf)
-                        </span>
+                        <div className="flex flex-wrap items-center gap-2 font-mono font-semibold">
+                          <span>
+                            {item.member_id} — {item.member_type_label} ({Math.round(item.confidence * 100)}% conf)
+                          </span>
+                          {item.canonical_key && (
+                            <Badge variant="outline" className="font-mono text-[10px]">
+                              {item.canonical_key}
+                            </Badge>
+                          )}
+                          {item.level && (
+                            <Badge variant="secondary" className="text-[10px]">
+                              Level: {item.level}
+                            </Badge>
+                          )}
+                        </div>
                         <Badge variant="warning">Classification Review</Badge>
                       </div>
                       {item.review_reason && (
@@ -372,24 +433,56 @@ export function ValidationPage() {
                             {m.applicable_requirements.join(", ") || "None"}
                           </div>
 
-                          {m.extracted_values.length > 0 && (
+                          {m.field_evidence_summary && Object.keys(m.field_evidence_summary).length > 0 ? (
                             <div className="flex flex-wrap gap-1.5">
-                              {m.extracted_values.map((ev) => (
-                                <span
-                                  key={ev.record_id}
-                                  title={`Source: ${ev.source_reference ?? "unknown"} (${ev.verification_status})`}
-                                  className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 font-mono text-[11px]"
-                                >
-                                  <span>
-                                    {ev.field_name}={ev.value}
-                                    {ev.unit ? ` ${ev.unit}` : ""}
+                              {Object.entries(m.field_evidence_summary).map(([cfName, summary]) => {
+                                const firstVal = m.extracted_values.find((ev) => ev.field_name === cfName);
+                                const aliasesText =
+                                  summary.original_field_names.length > 0
+                                    ? `Aliases: ${summary.original_field_names.join(", ")}`
+                                    : "";
+                                return (
+                                  <span
+                                    key={cfName}
+                                    title={`${aliasesText} | Sources: ${summary.sources.join("; ")} | Status: ${summary.status}`}
+                                    className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 font-mono text-[11px]"
+                                  >
+                                    <span>
+                                      {cfName}
+                                      {firstVal ? `=${firstVal.value}${firstVal.unit ? ` ${firstVal.unit}` : ""}` : ""}
+                                    </span>
+                                    {summary.corroborated && (
+                                      <span className="text-[10px] text-emerald-700 dark:text-emerald-400">
+                                        ({summary.independent_source_count} src)
+                                      </span>
+                                    )}
+                                    <span className="text-[10px] text-muted-foreground">
+                                      [{summary.status}]
+                                    </span>
                                   </span>
-                                  <span className="text-[10px] text-muted-foreground">
-                                    [{ev.verification_status}]
-                                  </span>
-                                </span>
-                              ))}
+                                );
+                              })}
                             </div>
+                          ) : (
+                            m.extracted_values.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {m.extracted_values.map((ev) => (
+                                  <span
+                                    key={ev.record_id}
+                                    title={`Source: ${ev.source_reference ?? "unknown"} (${ev.verification_status})`}
+                                    className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 font-mono text-[11px]"
+                                  >
+                                    <span>
+                                      {ev.field_name}={ev.value}
+                                      {ev.unit ? ` ${ev.unit}` : ""}
+                                    </span>
+                                    <span className="text-[10px] text-muted-foreground">
+                                      [{ev.verification_status}]
+                                    </span>
+                                  </span>
+                                ))}
+                              </div>
+                            )
                           )}
 
                           {m.missing_fields.length > 0 && (
@@ -499,6 +592,54 @@ export function ValidationPage() {
                     ))}
                   </ul>
                 )}
+                {(validation.missing_field_explanations?.length ?? 0) > 0 && (
+                  <div className="space-y-2 border-t pt-3">
+                    <div className="text-xs font-semibold text-foreground">
+                      Related Candidate Mappings ({validation.missing_field_explanations!.length})
+                    </div>
+                    <div className="space-y-1.5 max-h-60 overflow-y-auto">
+                      {validation.missing_field_explanations!.slice(0, 12).map((mex, idx) => (
+                        <div
+                          key={`${mex.expected_member}-${mex.missing_field}-${mex.candidate_member}-${idx}`}
+                          className="rounded border bg-muted/40 p-2 text-[11px]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono font-semibold">
+                              {mex.expected_member}.{mex.missing_field} → candidate{" "}
+                              {mex.candidate_member} ({mex.candidate_value || "—"})
+                            </span>
+                            <Badge variant="outline">{mex.mapping_status}</Badge>
+                          </div>
+                          <p className="mt-0.5 text-muted-foreground">{mex.reason_not_accepted}</p>
+                          <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono text-[10px] text-muted-foreground">
+                              Source: {mex.candidate_source || "project_schedule"}
+                            </span>
+                            {mex.can_approve_alias && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-6 px-2 text-[10px]"
+                                disabled={approveAliasMutation.isPending}
+                                onClick={() =>
+                                  approveAliasMutation.mutate({
+                                    memberId: mex.expected_member,
+                                    targetMemberId: mex.candidate_member,
+                                    targetMemberType: mex.candidate_member_type,
+                                    sourceEvidence: mex.candidate_source,
+                                  })
+                                }
+                              >
+                                Approve Alias Mapping
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </CardContent>
             </Card>
 
@@ -516,6 +657,16 @@ export function ValidationPage() {
                   </p>
                 ) : (
                   validation.validation_results.map((res) => {
+                    const conflictGroup = (
+                      res.details as {
+                        group?: {
+                          canonical_member_key?: string | null;
+                          reinforcement_position?: string | null;
+                          reinforcement_zone?: string | null;
+                          level?: string | null;
+                        };
+                      } | null
+                    )?.group;
                     const conflictValues = Array.isArray(
                       (res.details as { values?: unknown } | null)?.values
                     )
@@ -525,6 +676,9 @@ export function ValidationPage() {
                             value?: string;
                             unit?: string | null;
                             source?: string | null;
+                            revision?: string | null;
+                            reinforcement_position?: string | null;
+                            reinforcement_zone?: string | null;
                           }>;
                         }).values ?? [])
                       : [];
@@ -535,7 +689,7 @@ export function ValidationPage() {
                       >
                         <div className="flex items-start justify-between gap-3">
                           <div>
-                            <div className="flex items-center gap-2 font-mono font-semibold">
+                            <div className="flex flex-wrap items-center gap-1.5 font-mono font-semibold">
                               {res.status === "failed" || res.status === "conflict" ? (
                                 <AlertOctagon className="h-3.5 w-3.5 text-destructive" />
                               ) : (
@@ -543,6 +697,21 @@ export function ValidationPage() {
                               )}
                               <span>{res.rule_code}</span>
                               {res.member_id && <span>({res.member_id})</span>}
+                              {conflictGroup?.reinforcement_position && (
+                                <Badge variant="secondary" className="text-[10px]">
+                                  Pos: {conflictGroup.reinforcement_position}
+                                </Badge>
+                              )}
+                              {conflictGroup?.reinforcement_zone && (
+                                <Badge variant="secondary" className="text-[10px]">
+                                  Zone: {conflictGroup.reinforcement_zone}
+                                </Badge>
+                              )}
+                              {conflictGroup?.level && (
+                                <Badge variant="outline" className="text-[10px]">
+                                  Level: {conflictGroup.level}
+                                </Badge>
+                              )}
                             </div>
                             <p className="mt-1 text-muted-foreground">{res.message}</p>
                           </div>
@@ -633,7 +802,11 @@ export function ValidationPage() {
                   <Label htmlFor="manual-field-name">Field Name</Label>
                   <Input
                     id="manual-field-name"
-                    placeholder="e.g. width, bottom_bar_diameter"
+                    placeholder={
+                      taskType === "column_reinforcement_detail"
+                        ? "e.g. width, depth, longitudinal_bar_diameter"
+                        : "e.g. width, bottom_bar_diameter"
+                    }
                     value={fieldName}
                     onChange={(e) => setFieldName(e.target.value)}
                     required

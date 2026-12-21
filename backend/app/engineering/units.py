@@ -33,6 +33,8 @@ DIMENSIONAL_FIELDS: set[str] = {
     "bottom_bar_spacing",
     "bottom_transverse_diameter",
     "bottom_transverse_spacing",
+    "longitudinal_bar_diameter",
+    "main_bar_diameter",
     "top_bar_diameter",
     "top_bar_spacing",
     "stirrup_diameter",
@@ -82,6 +84,8 @@ COUNT_FIELDS: set[str] = {
     "bar_quantity",
     "bottom_bar_quantity",
     "top_bar_quantity",
+    "longitudinal_bar_quantity",
+    "main_bar_quantity",
     "bars_per_member",
     "arch_quantity",
 }
@@ -89,6 +93,8 @@ COUNT_FIELDS: set[str] = {
 REBAR_DIAMETER_FIELDS: set[str] = {
     "bottom_bar_diameter",
     "bottom_transverse_diameter",
+    "longitudinal_bar_diameter",
+    "main_bar_diameter",
     "top_bar_diameter",
     "stirrup_diameter",
     "tie_diameter",

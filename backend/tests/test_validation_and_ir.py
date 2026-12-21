@@ -273,10 +273,10 @@ async def test_beam_and_column_cad_generation_with_varying_bars_and_preview(test
     # Column C1 with 8 longitudinal bars (must NOT draw only 4!)
     for fname, val, unit in [
         ("width", "400", "mm"),
-        ("length", "600", "mm"),
+        ("depth", "600", "mm"),
         ("clear_cover", "40", "mm"),
-        ("bottom_bar_diameter", "20", "mm"),
-        ("bar_quantity", "8", "nos"),
+        ("longitudinal_bar_diameter", "20", "mm"),
+        ("longitudinal_bar_quantity", "8", "nos"),
         ("tie_diameter", "10", "mm"),
         ("tie_spacing", "150", "mm"),
         ("column_height", "3200", "mm"),

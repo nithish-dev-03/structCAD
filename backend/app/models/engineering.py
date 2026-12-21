@@ -46,6 +46,57 @@ class ExtractedRecord(Base, TimestampMixin):
     normalized_unit: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     drawing_number: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     revision: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    level: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    reinforcement_position: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    reinforcement_zone: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    canonical_member_key: Mapped[Optional[str]] = mapped_column(String(160), nullable=True, index=True)
+    evidence_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    reviewed_by_user_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    reviewed_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class EngineeringPropertyReview(Base, TimestampMixin):
+    """Engineer review & consolidated property state separate from raw source observations."""
+
+    __tablename__ = "engineering_property_reviews"
+    __table_args__ = (
+        Index("ix_prop_review_proj_owner", "project_id", "owner_id"),
+        Index(
+            "ix_prop_review_lookup",
+            "project_id",
+            "owner_id",
+            "canonical_member_key",
+            "canonical_field",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    owner_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    canonical_member_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    member_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    member_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    canonical_field: Mapped[str] = mapped_column(String(128), nullable=False)
+    reinforcement_position: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    reinforcement_zone: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    review_status: Mapped[str] = mapped_column(String(32), default="unverified", nullable=False)
+    consolidated_value: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    consolidated_unit: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    corrected_value: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    corrected_unit: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    correction_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    correction_provenance: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    selected_evidence_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    reviewed_by_user_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    reviewed_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
 class ExtractionChunk(Base, TimestampMixin):
@@ -99,6 +150,11 @@ class StructuralMember(Base, TimestampMixin):
     approval_status: Mapped[str] = mapped_column(
         String(32), default="pending_review", nullable=False
     )
+    canonical_key: Mapped[Optional[str]] = mapped_column(String(160), nullable=True, index=True)
+    level: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    drawing_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    revision: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    aliases_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
 
 
 class ReinforcementRecord(Base, TimestampMixin):

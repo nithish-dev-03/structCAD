@@ -510,14 +510,49 @@ def _extract_candidates_from_pdf_table(
                             confidence=0.92,
                         )
                     )
+            elif any(tok in nh for tok in ("main_reinf", "main_bar", "longitudinal")):
+                is_col = member_type in {"column", "pier"}
+                qty_field = "longitudinal_bar_quantity" if is_col else "main_bar_quantity"
+                dia_field = "longitudinal_bar_diameter" if is_col else "main_bar_diameter"
+                m_bar = _BAR_COUNT_DIA_RE.match(val)
+                if m_bar:
+                    candidates.append(
+                        CandidateExtraction(
+                            member_id=member_id,
+                            member_type=member_type,
+                            field_name=qty_field,
+                            field_value=m_bar.group(1),
+                            unit="nos",
+                            source_reference=src_ref,
+                            original_text=row_snippet[:240],
+                            extraction_method="deterministic_table_extraction",
+                            confidence=0.92,
+                        )
+                    )
+                    candidates.append(
+                        CandidateExtraction(
+                            member_id=member_id,
+                            member_type=member_type,
+                            field_name=dia_field,
+                            field_value=m_bar.group(2),
+                            unit="mm",
+                            source_reference=src_ref,
+                            original_text=row_snippet[:240],
+                            extraction_method="deterministic_table_extraction",
+                            confidence=0.92,
+                        )
+                    )
             elif any(tok in nh for tok in ("stirrup", "links", "ties")):
+                is_col = member_type in {"column", "pier"}
+                dia_field = "tie_diameter" if is_col else "stirrup_diameter"
+                sp_field = "tie_spacing" if is_col else "stirrup_spacing"
                 m_st = _REBAR_AT_CELL_RE.match(val)
                 if m_st:
                     candidates.append(
                         CandidateExtraction(
                             member_id=member_id,
                             member_type=member_type,
-                            field_name="stirrup_diameter",
+                            field_name=dia_field,
                             field_value=m_st.group(3),
                             unit="mm",
                             source_reference=src_ref,
@@ -530,7 +565,7 @@ def _extract_candidates_from_pdf_table(
                         CandidateExtraction(
                             member_id=member_id,
                             member_type=member_type,
-                            field_name="stirrup_spacing",
+                            field_name=sp_field,
                             field_value=m_st.group(4),
                             unit="mm",
                             source_reference=src_ref,

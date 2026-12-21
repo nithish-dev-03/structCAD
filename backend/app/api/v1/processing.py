@@ -18,9 +18,11 @@ from app.document_processors.classifier import DocumentClassifier
 from app.embeddings.vector_store import ProjectVectorStore
 from app.engineering.member_taxonomy import (
     MEMBER_TYPE_LABELS,
+    build_canonical_member_key,
     build_document_context_index,
     classify_structural_member,
     detect_group_label_ids,
+    extract_member_level,
     is_scope_identifier,
     normalize_member_type,
 )
@@ -34,6 +36,7 @@ from app.schemas.engineering import (
     ChunkRetryResponse,
     ConflictResolveRequest,
     ExtractionChunkRead,
+    MemberAliasApprovalRequest,
     MemberClassificationConfirmRequest,
     MemberRegistryEntryRead,
     MissingInformationRead,
@@ -634,11 +637,26 @@ def _build_validation_summary(project_id: str, summary: dict) -> ValidationSumma
         ],
         conflict_count=summary["conflict_count"],
         unverified_count=summary["unverified_count"],
+        unverified_fields_count=int(
+            summary.get("unverified_fields_count", summary["unverified_count"])
+        ),
+        unverified_evidence_count=int(
+            summary.get("unverified_evidence_count", summary["unverified_count"])
+        ),
         compatible_members=summary.get("compatible_members", []),
         excluded_members=summary.get("excluded_members", []),
         members_needing_classification_review=summary.get(
             "members_needing_classification_review", []
         ),
+        conflict_groups=summary.get("conflict_groups", []),
+        duplicate_evidence_count=int(summary.get("duplicate_evidence_count", 0)),
+        participating_conflict_records_count=int(
+            summary.get("participating_conflict_records_count", 0)
+        ),
+        project_conflict_groups_count=int(summary.get("project_conflict_groups_count", 0)),
+        incomplete_chunks_count=int(summary.get("incomplete_chunks_count", 0)),
+        missing_field_explanations=summary.get("missing_field_explanations", []),
+        record_metrics=summary.get("record_metrics", {}),
     )
 
 
@@ -732,17 +750,25 @@ async def list_project_member_registry(
         ctx_idx = build_document_context_index(doc_texts)
         results: list[MemberRegistryEntryRead] = []
         for code in all_codes:
+            reg = members_by_code.get(code)
             cls = classify_structural_member(
                 member_id=code,
                 records=recs_by_code.get(code, []),
                 context_index=ctx_idx,
-                existing_member=members_by_code.get(code),
+                existing_member=reg,
             )
             results.append(
                 MemberRegistryEntryRead(
                     member_id=cls.member_id,
+                    canonical_key=cls.canonical_key
+                    or (reg.canonical_key if reg else None)
+                    or build_canonical_member_key(cls.member_id, cls.member_type, cls.level),
                     member_type=cls.member_type,
                     member_type_label=MEMBER_TYPE_LABELS.get(cls.member_type, cls.member_type),
+                    level=cls.level or (reg.level if reg else None),
+                    drawing_id=reg.drawing_id if reg else None,
+                    revision=reg.revision if reg else None,
+                    aliases=list(reg.aliases_json or []) if reg else [],
                     classification_source=cls.classification_source,
                     classification_confidence=cls.confidence,
                     classification_status=cls.classification_status,
@@ -800,10 +826,18 @@ async def confirm_member_classification(
             detail=f"Member '{clean_id}' does not exist in this project; upload or extract member records first.",
         )
 
+    eff_level = (
+        payload.level.strip().upper()
+        if payload.level and payload.level.strip()
+        else (existing.level if existing and existing.level else extract_member_level(clean_id))
+    )
+    ckey = build_canonical_member_key(clean_id, canonical, eff_level)
     refs = sorted({r.source_reference for r in recs if r.source_reference})
     cls_payload = {
         "member_id": clean_id,
+        "canonical_key": ckey,
         "member_type": canonical,
+        "level": eff_level,
         "confidence": 1.0,
         "is_ambiguous": False,
         "needs_human_review": False,
@@ -818,20 +852,23 @@ async def confirm_member_classification(
         dims = dict(existing.dimensions_json or {})
         dims["_classification"] = cls_payload
         existing.member_type = canonical
+        existing.canonical_key = ckey
+        existing.level = eff_level
         existing.dimensions_json = dims
         existing.approval_status = "classification_confirmed"
     else:
-        db.add(
-            StructuralMember(
-                project_id=project_id,
-                owner_id=current_user.id,
-                member_code=clean_id,
-                member_type=canonical,
-                units="mm",
-                dimensions_json={"_classification": cls_payload},
-                approval_status="classification_confirmed",
-            )
+        existing = StructuralMember(
+            project_id=project_id,
+            owner_id=current_user.id,
+            member_code=clean_id,
+            member_type=canonical,
+            canonical_key=ckey,
+            level=eff_level,
+            units="mm",
+            dimensions_json={"_classification": cls_payload},
+            approval_status="classification_confirmed",
         )
+        db.add(existing)
 
     await record_audit_log(
         db,
@@ -839,17 +876,147 @@ async def confirm_member_classification(
         project_id=project_id,
         action="MEMBER_CLASSIFICATION_CONFIRMED",
         resource_type="structural_member",
-        details=f"Confirmed {clean_id} as {canonical}",
+        details=f"Confirmed {clean_id} ({ckey}) as {canonical}",
     )
     await db.commit()
     return MemberRegistryEntryRead(
         member_id=clean_id,
+        canonical_key=ckey,
         member_type=canonical,
         member_type_label=MEMBER_TYPE_LABELS.get(canonical, canonical),
+        level=eff_level,
+        aliases=list(existing.aliases_json or []),
         classification_source=cls_payload["classification_source"],
         classification_confidence=1.0,
         classification_status="confirmed",
         supporting_sources=refs,
+        review_status="approved",
+        needs_human_review=False,
+        review_reason=payload.notes,
+    )
+
+
+@router.post(
+    "/projects/{project_id}/members/{member_id:path}/approve-alias",
+    response_model=MemberRegistryEntryRead,
+)
+async def approve_member_alias(
+    project_id: str,
+    member_id: str,
+    payload: MemberAliasApprovalRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Explicitly approve a controlled alias mapping from member_id -> target_member_id."""
+    await ProjectRepository.get_owned(db, project_id, current_user.id)
+    clean_id = unquote(member_id).strip().upper()
+    target_id = payload.target_member_id.strip().upper()
+    if clean_id == target_id:
+        raise HTTPException(status_code=400, detail="Cannot map a member ID as an alias to itself.")
+
+    member = await db.scalar(
+        select(StructuralMember).where(
+            StructuralMember.project_id == project_id,
+            StructuralMember.owner_id == current_user.id,
+            func.upper(func.trim(StructuralMember.member_code)) == clean_id,
+        )
+    )
+    target_member = await db.scalar(
+        select(StructuralMember).where(
+            StructuralMember.project_id == project_id,
+            StructuralMember.owner_id == current_user.id,
+            func.upper(func.trim(StructuralMember.member_code)) == target_id,
+        )
+    )
+    target_recs = (
+        await db.scalars(
+            select(ExtractedRecord).where(
+                ExtractedRecord.project_id == project_id,
+                ExtractedRecord.owner_id == current_user.id,
+                func.upper(func.trim(ExtractedRecord.member_id)) == target_id,
+                ExtractedRecord.verification_status != "rejected",
+            )
+        )
+    ).all()
+    if not target_member and not target_recs:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Target member '{target_id}' does not exist in project.",
+        )
+
+    target_type = normalize_member_type(
+        payload.target_member_type
+        or (target_member.member_type if target_member else None)
+        or next((r.member_type for r in target_recs if r.member_type), None)
+    )
+    if member is not None:
+        src_type = normalize_member_type(member.member_type)
+        if src_type != "unknown" and target_type != "unknown" and src_type != target_type:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot alias '{clean_id}' ({src_type}) to '{target_id}' ({target_type}) "
+                    "across incompatible structural member types."
+                ),
+            )
+    else:
+        member = StructuralMember(
+            project_id=project_id,
+            owner_id=current_user.id,
+            member_code=clean_id,
+            member_type=target_type,
+            canonical_key=build_canonical_member_key(clean_id, target_type),
+            units="mm",
+            dimensions_json={},
+            aliases_json=[],
+            approval_status="classification_confirmed",
+        )
+        db.add(member)
+
+    ts = datetime.now(timezone.utc).isoformat()
+    alias_entry = {
+        "alias": clean_id,
+        "target_member_id": target_id,
+        "target_member_type": target_type,
+        "source_evidence": payload.source_evidence or f"engineer:{current_user.email}",
+        "status": "approved",
+        "approved_by": current_user.email,
+        "approved_at": ts,
+        "notes": payload.notes,
+    }
+    aliases = [
+        a
+        for a in list(member.aliases_json or [])
+        if not (isinstance(a, dict) and a.get("target_member_id") == target_id)
+    ]
+    aliases.append(alias_entry)
+    member.aliases_json = aliases
+    if member.member_type == "unknown" and target_type != "unknown":
+        member.member_type = target_type
+    member.canonical_key = build_canonical_member_key(
+        clean_id, member.member_type, member.level
+    )
+
+    await record_audit_log(
+        db,
+        user_id=current_user.id,
+        project_id=project_id,
+        action="MEMBER_ALIAS_APPROVED",
+        resource_type="structural_member",
+        details=f"Approved controlled alias {clean_id} -> {target_id} ({target_type})",
+    )
+    await db.commit()
+    return MemberRegistryEntryRead(
+        member_id=clean_id,
+        canonical_key=member.canonical_key,
+        member_type=member.member_type,
+        member_type_label=MEMBER_TYPE_LABELS.get(member.member_type, member.member_type),
+        level=member.level,
+        aliases=aliases,
+        classification_source=f"alias_approved:{current_user.email}",
+        classification_confidence=1.0,
+        classification_status="confirmed",
+        supporting_sources=[alias_entry["source_evidence"]],
         review_status="approved",
         needs_human_review=False,
         review_reason=payload.notes,

@@ -103,14 +103,135 @@ export interface ExtractedRecord {
   original_text: string | null;
   extraction_method: ProvenanceMethod;
   confidence: number | null;
-  verification_status: "unverified" | "verified" | "conflicting" | "rejected" | "user_provided";
+  verification_status:
+    | "unverified"
+    | "verified"
+    | "conflicting"
+    | "rejected"
+    | "needs_clarification"
+    | "user_provided";
   is_inferred: boolean;
   notes: string | null;
   normalized_value?: string | null;
   normalized_unit?: string | null;
   drawing_number?: string | null;
   revision?: string | null;
+  level?: string | null;
+  reinforcement_position?: string | null;
+  reinforcement_zone?: string | null;
+  canonical_member_key?: string | null;
+  reviewed_by_user_id?: string | null;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  review_reason?: string | null;
   created_at: string;
+}
+
+export interface EvidenceObservation {
+  record_id: string;
+  document_id?: string | null;
+  document_filename?: string | null;
+  document_category?: string | null;
+  original_field_name: string;
+  raw_value?: string | null;
+  extracted_value?: string | null;
+  unit?: string | null;
+  normalized_value?: string | null;
+  normalized_unit?: string | null;
+  source_reference?: string | null;
+  page_number?: number | null;
+  table_number?: number | null;
+  sheet_name?: string | null;
+  row_number?: number | null;
+  original_text?: string | null;
+  extraction_method: string;
+  confidence?: number | null;
+  verification_status: string;
+  is_inferred: boolean;
+  revision?: string | null;
+  evidence_role:
+    | "primary"
+    | "independent_corroboration"
+    | "duplicate_copy"
+    | "conflicting_value"
+    | "rejected";
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  notes?: string | null;
+  created_at?: string | null;
+}
+
+export interface CanonicalEngineeringProperty {
+  property_key: string;
+  canonical_member_key: string;
+  member_id: string;
+  member_type: string;
+  member_type_label: string;
+  level?: string | null;
+  canonical_field: string;
+  display_label: string;
+  reinforcement_position?: string | null;
+  reinforcement_zone?: string | null;
+  consolidated_value?: string | null;
+  consolidated_unit?: string | null;
+  normalized_value?: string | null;
+  normalized_unit?: string | null;
+  review_status: "unverified" | "verified" | "rejected" | "conflict" | "needs_clarification";
+  corroborated: boolean;
+  is_required: boolean;
+  has_conflict: boolean;
+  has_ambiguous_evidence: boolean;
+  evidence_count: number;
+  duplicate_count: number;
+  independent_source_count: number;
+  distinct_values: string[];
+  sources: string[];
+  documents: Array<{
+    document_id?: string | null;
+    filename: string;
+    file_extension?: string | null;
+  }>;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  review_notes?: string | null;
+  corrected_value?: string | null;
+  corrected_unit?: string | null;
+  correction_reason?: string | null;
+  correction_provenance?: string | null;
+  evidence_records: EvidenceObservation[];
+}
+
+export interface ConsolidatedMetricsSummary {
+  total_evidence_records: number;
+  unique_canonical_properties: number;
+  duplicate_evidence_records: number;
+  independently_corroborated_properties: number;
+  conflicting_property_groups: number;
+  missing_required_properties: number;
+  unverified_canonical_properties: number;
+  verified_canonical_properties: number;
+  rejected_properties: number;
+  needs_clarification_properties: number;
+  unverified_evidence_records: number;
+  verified_evidence_records: number;
+  counting_explanation: string;
+}
+
+export interface SourcePreviewResponse {
+  record_id: string;
+  document_id?: string | null;
+  filename?: string | null;
+  file_extension?: string | null;
+  source_reference?: string | null;
+  page_number?: number | null;
+  sheet_name?: string | null;
+  row_number?: number | null;
+  preview_kind: "pdf_page" | "spreadsheet_rows" | "dxf_geometry" | "text_excerpt" | "metadata_only";
+  page_image_base64?: string | null;
+  text_excerpt?: string | null;
+  table_rows: string[][];
+  highlighted_row_index?: number | null;
+  dxf_preview?: DxfPreviewPayload | null;
 }
 
 export interface ChunkRetryResponse {
@@ -198,10 +319,63 @@ export interface MemberClassificationEvidence {
   source_reference?: string | null;
 }
 
+export interface ConflictGroupSummary {
+  group_key?: string;
+  member_id: string;
+  canonical_member_key?: string | null;
+  member_type?: string | null;
+  field_name: string;
+  reinforcement_position?: string | null;
+  reinforcement_zone?: string | null;
+  level?: string | null;
+  revisions?: string[];
+  conflict_type?: string;
+  message: string;
+  values: Array<{
+    record_id: string;
+    value: string | null;
+    unit?: string | null;
+    normalized_value?: string | null;
+    normalized_unit?: string | null;
+    source?: string | null;
+    revision?: string | null;
+    reinforcement_position?: string | null;
+    reinforcement_zone?: string | null;
+    extraction_method?: string | null;
+    verification_status: string;
+  }>;
+}
+
+export interface MissingFieldExplanation {
+  missing_field: string;
+  expected_member: string;
+  expected_member_type?: string;
+  candidate_member: string;
+  candidate_member_type?: string;
+  candidate_value?: string;
+  candidate_source?: string;
+  mapping_status: string;
+  can_approve_alias?: boolean;
+  reason_not_accepted: string;
+}
+
+export interface FieldEvidenceSummaryItem {
+  canonical_field: string;
+  original_field_names: string[];
+  status: string;
+  evidence_count: number;
+  duplicate_count: number;
+  independent_source_count: number;
+  corroborated: boolean;
+  sources: string[];
+}
+
 export interface MemberValidationAssessment {
   member_id: string;
+  canonical_key?: string | null;
   member_type: string;
   member_type_label: string;
+  level?: string | null;
   classification_confidence: number;
   needs_classification_review: boolean;
   applicable_requirements: string[];
@@ -210,7 +384,11 @@ export interface MemberValidationAssessment {
   conflicts: Array<{ field_name: string; message: string }>;
   failed_rules: Array<{ rule_code: string; message: string }>;
   extracted_values: MemberExtractedValueSummary[];
+  field_statuses?: Record<string, string>;
+  field_evidence_summary?: Record<string, FieldEvidenceSummaryItem>;
+  duplicate_evidence_count?: number;
   unverified_count?: number;
+  unverified_evidence_count?: number;
   status?: string;
   exclusion_reason?: string;
   applicable_task?: string | null;
@@ -227,17 +405,29 @@ export interface ValidationSummary {
   validation_results: ValidationResultItem[];
   conflict_count: number;
   unverified_count: number;
+  unverified_fields_count?: number;
+  unverified_evidence_count?: number;
   compatible_members?: MemberValidationAssessment[];
   excluded_members?: MemberValidationAssessment[];
   members_needing_classification_review?: Array<{
     member_id: string;
+    canonical_key?: string | null;
     member_type: string;
     member_type_label: string;
+    level?: string | null;
     confidence: number;
     is_ambiguous: boolean;
     review_reason?: string | null;
+    candidate_aliases?: MissingFieldExplanation[];
     evidence: MemberClassificationEvidence[];
   }>;
+  conflict_groups?: ConflictGroupSummary[];
+  duplicate_evidence_count?: number;
+  participating_conflict_records_count?: number;
+  project_conflict_groups_count?: number;
+  incomplete_chunks_count?: number;
+  missing_field_explanations?: MissingFieldExplanation[];
+  record_metrics?: Record<string, number>;
 }
 
 export type JobStatus =
@@ -445,10 +635,10 @@ export interface PaginationMeta {
   has_previous: boolean;
 }
 
-export interface PaginatedResponse<T> {
+export interface PaginatedResponse<T, S = Record<string, number>> {
   items: T[];
   pagination: PaginationMeta;
-  summary?: Record<string, number>;
+  summary?: S;
 }
 
 export interface ExtractionFilterParams {
@@ -456,7 +646,31 @@ export interface ExtractionFilterParams {
   verification_status?: string;
   is_inferred?: boolean;
   member_id?: string;
+  member_type?: string;
   field_name?: string;
+  document_id?: string;
+  extraction_method?: string;
+}
+
+export interface PropertyFilterParams {
+  search?: string;
+  member_id?: string;
+  member_type?: string;
+  field_name?: string;
+  document_id?: string;
+  extraction_method?: string;
+  review_status?: string;
+  conflicts_only?: boolean;
+  corroborated_only?: boolean;
+}
+
+export interface BulkPropertyReviewResponse {
+  requested_count: number;
+  updated_count: number;
+  skipped_conflicting_count: number;
+  action: string;
+  selection_scope: "selected_keys" | "all_matching";
+  success: boolean;
 }
 
 export interface BulkExtractionResponse {

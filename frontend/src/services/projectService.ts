@@ -2,7 +2,10 @@ import { apiRequest, downloadWithAuth } from "@/lib/apiClient";
 import type {
   BBSRow,
   BulkExtractionResponse,
+  BulkPropertyReviewResponse,
+  CanonicalEngineeringProperty,
   ChunkRetryResponse,
+  ConsolidatedMetricsSummary,
   DashboardSummary,
   DocumentCategory,
   DocumentItem,
@@ -16,7 +19,9 @@ import type {
   PaginatedResponse,
   ProcessingJob,
   Project,
+  PropertyFilterParams,
   ReviewRecord,
+  SourcePreviewResponse,
   SystemConfigStatus,
   ValidationSummary,
 } from "@/types/api";
@@ -130,12 +135,87 @@ export const documentService = {
     if (params?.verification_status) qs.set("verification_status", params.verification_status);
     if (params?.is_inferred !== undefined) qs.set("is_inferred", String(params.is_inferred));
     if (params?.member_id) qs.set("member_id", params.member_id);
+    if (params?.member_type) qs.set("member_type", params.member_type);
     if (params?.field_name) qs.set("field_name", params.field_name);
+    if (params?.document_id) qs.set("document_id", params.document_id);
+    if (params?.extraction_method) qs.set("extraction_method", params.extraction_method);
     const queryStr = qs.toString();
     return apiRequest<PaginatedResponse<ExtractedRecord>>(
       `/projects/${projectId}/extractions${queryStr ? `?${queryStr}` : ""}`
     );
   },
+
+  listProjectProperties: (
+    projectId: string,
+    params?: {
+      page?: number;
+      page_size?: number;
+    } & PropertyFilterParams
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.page_size) qs.set("page_size", String(params.page_size));
+    if (params?.search) qs.set("search", params.search);
+    if (params?.member_id) qs.set("member_id", params.member_id);
+    if (params?.member_type) qs.set("member_type", params.member_type);
+    if (params?.field_name) qs.set("field_name", params.field_name);
+    if (params?.document_id) qs.set("document_id", params.document_id);
+    if (params?.extraction_method) qs.set("extraction_method", params.extraction_method);
+    if (params?.review_status) qs.set("review_status", params.review_status);
+    if (params?.conflicts_only) qs.set("conflicts_only", "true");
+    if (params?.corroborated_only) qs.set("corroborated_only", "true");
+    const queryStr = qs.toString();
+    return apiRequest<PaginatedResponse<CanonicalEngineeringProperty, ConsolidatedMetricsSummary>>(
+      `/projects/${projectId}/properties${queryStr ? `?${queryStr}` : ""}`
+    );
+  },
+
+  reviewProperty: (
+    projectId: string,
+    payload: {
+      property_key: string;
+      action:
+        | "verify"
+        | "reject"
+        | "flag_conflict"
+        | "needs_clarification"
+        | "correct_value"
+        | "reset_unverified";
+      selected_value?: string;
+      selected_unit?: string;
+      selected_evidence_ids?: string[];
+      corrected_value?: string;
+      corrected_unit?: string;
+      reason?: string;
+      provenance?: string;
+      notes?: string;
+    }
+  ) =>
+    apiRequest<CanonicalEngineeringProperty>(`/projects/${projectId}/properties/review`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  bulkReviewProperties: (
+    projectId: string,
+    payload: {
+      selection_scope: "selected_keys" | "all_matching";
+      property_keys?: string[];
+      filters?: PropertyFilterParams;
+      action: "verify" | "reject" | "flag_conflict" | "needs_clarification" | "reset_unverified";
+      reason?: string;
+      notes?: string;
+    }
+  ) =>
+    apiRequest<BulkPropertyReviewResponse>(`/projects/${projectId}/properties/bulk-review`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  previewEvidenceSource: (projectId: string, recordId: string) =>
+    apiRequest<SourcePreviewResponse>(
+      `/projects/${projectId}/evidence/${encodeURIComponent(recordId)}/source-preview`
+    ),
 
   createManualExtraction: (
     projectId: string,
@@ -272,10 +352,28 @@ export const workflowService = {
   confirmMemberClassification: (
     projectId: string,
     memberId: string,
-    payload: { member_type: string; notes?: string }
+    payload: { member_type: string; level?: string; notes?: string }
   ) =>
     apiRequest<MemberRegistryEntry>(
       `/projects/${projectId}/members/${encodeURIComponent(memberId)}/confirm-classification`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  approveMemberAlias: (
+    projectId: string,
+    memberId: string,
+    payload: {
+      target_member_id: string;
+      target_member_type?: string;
+      source_evidence?: string;
+      notes?: string;
+    }
+  ) =>
+    apiRequest<MemberRegistryEntry>(
+      `/projects/${projectId}/members/${encodeURIComponent(memberId)}/approve-alias`,
       {
         method: "POST",
         body: JSON.stringify(payload),

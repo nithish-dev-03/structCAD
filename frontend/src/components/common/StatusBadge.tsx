@@ -18,6 +18,8 @@ const STATUS_VARIANTS: Record<string, BadgeProps["variant"]> = {
 
   "needs review": "warning",
   needs_review: "warning",
+  needs_clarification: "warning",
+  "needs clarification": "warning",
   waiting_for_review: "warning",
   pending_review: "warning",
   pending: "warning",

@@ -20,14 +20,21 @@ from app.document_processors.classifier import (
 )
 from app.document_processors.registry import ProcessorRegistry
 from app.embeddings.vector_store import ProjectVectorStore
+from app.engineering.member_taxonomy import (
+    build_canonical_member_key,
+    compute_evidence_hash,
+    extract_member_level,
+    extract_reinforcement_context,
+)
 from app.extraction.chunk_manager import (
     PersistentDocumentExtractionResult,
+    compute_extraction_version,
     compute_normalized_value,
     execute_persistent_document_extraction,
 )
 from app.extraction.schemas import ExtractedFieldItem
 from app.extraction.service import StructuralExtractor, get_default_extractor
-from app.models.engineering import ExtractedRecord, StructuralMember
+from app.models.engineering import EngineeringPropertyReview, ExtractedRecord, StructuralMember
 from app.models.project import Document, DocumentChunk, Project
 from app.models.workflow import ProcessingJob, WorkflowCheckpoint
 from app.services.audit_service import record_audit_log
@@ -80,6 +87,16 @@ async def compute_validation_fingerprint(
             .order_by(StructuralMember.member_code.asc())
         )
     ).all()
+    prop_reviews = (
+        await db.scalars(
+            select(EngineeringPropertyReview)
+            .where(
+                EngineeringPropertyReview.project_id == project_id,
+                EngineeringPropertyReview.owner_id == owner_id,
+            )
+            .order_by(EngineeringPropertyReview.id.asc())
+        )
+    ).all()
     payload = {
         "task_type": task_type,
         "records": [
@@ -96,6 +113,17 @@ async def compute_validation_fingerprint(
             for r in recs
         ],
         "members": [(m.member_code, m.member_type, m.approval_status) for m in members],
+        "property_reviews": [
+            (
+                pr.id,
+                pr.canonical_member_key,
+                pr.canonical_field,
+                pr.review_status,
+                pr.corrected_value,
+                pr.reviewed_at,
+            )
+            for pr in prop_reviews
+        ],
     }
     raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -140,18 +168,36 @@ async def apply_conflict_resolution(
             )
         ).all()
     else:
-        siblings = (
+        from app.engineering.field_normalization import normalize_engineering_field_name
+
+        sel_norm = normalize_engineering_field_name(
+            selected.field_name,
+            member_type=selected.member_type,
+            original_text=selected.original_text,
+            source_reference=selected.source_reference,
+        )
+        same_member_records = (
             await db.scalars(
                 select(ExtractedRecord).where(
                     ExtractedRecord.project_id == project_id,
                     ExtractedRecord.owner_id == owner_id,
                     ExtractedRecord.member_id == selected.member_id,
-                    ExtractedRecord.field_name == selected.field_name,
                     ExtractedRecord.id != selected_record_id,
                     ExtractedRecord.verification_status != "rejected",
                 )
             )
         ).all()
+        siblings = [
+            sib
+            for sib in same_member_records
+            if normalize_engineering_field_name(
+                sib.field_name,
+                member_type=sib.member_type or selected.member_type,
+                original_text=sib.original_text,
+                source_reference=sib.source_reference,
+            )
+            == sel_norm
+        ]
 
     rejected_ids: list[str] = []
     for sib in siblings:
@@ -692,6 +738,29 @@ class StructuralWorkflowRunner:
                             extraction_method=cand.extraction_method,
                         )
                     )
+                    norm_val, norm_unit = compute_normalized_value(
+                        cand.field_name, cand.field_value, cand.unit
+                    )
+                    level = extract_member_level(
+                        cand.member_id,
+                        source_reference=cand.source_reference,
+                        original_text=cand.original_text,
+                    )
+                    pos, zone = extract_reinforcement_context(
+                        cand.field_name,
+                        original_text=cand.original_text,
+                        source_reference=cand.source_reference,
+                    )
+                    ckey = build_canonical_member_key(cand.member_id, cand.member_type, level)
+                    ev_hash = compute_evidence_hash(
+                        project_id=project_id,
+                        document_id=doc.id,
+                        canonical_member_key=ckey,
+                        field_name=cand.field_name,
+                        normalized_value=norm_val or str(cand.field_value or ""),
+                        source_reference=cand.source_reference,
+                        extraction_version=compute_extraction_version(),
+                    )
                     existing_det = await self.db.scalar(
                         select(ExtractedRecord).where(
                             ExtractedRecord.project_id == project_id,
@@ -702,11 +771,16 @@ class StructuralWorkflowRunner:
                             ExtractedRecord.source_reference == cand.source_reference,
                         )
                     )
+                    if existing_det is None:
+                        existing_det = await self.db.scalar(
+                            select(ExtractedRecord).where(
+                                ExtractedRecord.project_id == project_id,
+                                ExtractedRecord.document_id == doc.id,
+                                ExtractedRecord.evidence_hash == ev_hash,
+                            )
+                        )
                     if existing_det:
                         continue
-                    norm_val, norm_unit = compute_normalized_value(
-                        cand.field_name, cand.field_value, cand.unit
-                    )
                     self.db.add(
                         ExtractedRecord(
                             project_id=project_id,
@@ -719,6 +793,11 @@ class StructuralWorkflowRunner:
                             unit=cand.unit,
                             normalized_value=norm_val,
                             normalized_unit=norm_unit,
+                            level=level,
+                            reinforcement_position=pos,
+                            reinforcement_zone=zone,
+                            canonical_member_key=ckey,
+                            evidence_hash=ev_hash,
                             source_reference=cand.source_reference,
                             original_text=cand.original_text,
                             extraction_method=cand.extraction_method,
@@ -822,6 +901,24 @@ class StructuralWorkflowRunner:
             return doc_created, {}
 
         structured = chunk_res.structured
+        ext_ver = compute_extraction_version()
+        existing_doc_rows = (
+            await self.db.scalars(
+                select(ExtractedRecord).where(
+                    ExtractedRecord.project_id == project_id,
+                    ExtractedRecord.document_id == doc.id,
+                )
+            )
+        ).all()
+        by_exact_tuple: dict[tuple[str | None, str, str | None, str | None], ExtractedRecord] = {}
+        by_ev_hash: dict[str, ExtractedRecord] = {}
+        for er in existing_doc_rows:
+            by_exact_tuple[
+                ((er.member_id or "").strip().upper() or None, er.field_name, er.field_value, er.source_reference)
+            ] = er
+            if er.evidence_hash:
+                by_ev_hash[er.evidence_hash] = er
+
         for item in structured.items:
             src_ref = item.source_reference or doc.filename
             item_method = (
@@ -829,16 +926,36 @@ class StructuralWorkflowRunner:
                 or structured.extraction_method
                 or "gemini_structured_extraction"
             )
-            existing = await self.db.scalar(
-                select(ExtractedRecord).where(
-                    ExtractedRecord.project_id == project_id,
-                    ExtractedRecord.document_id == doc.id,
-                    ExtractedRecord.member_id == item.member_id,
-                    ExtractedRecord.field_name == item.field_name,
-                    ExtractedRecord.field_value == item.field_value,
-                    ExtractedRecord.source_reference == src_ref,
-                )
+            norm_val, norm_unit = compute_normalized_value(
+                item.field_name, item.field_value, item.unit
             )
+            level = extract_member_level(
+                item.member_id,
+                source_reference=src_ref,
+                original_text=item.original_text,
+            )
+            pos, zone = extract_reinforcement_context(
+                item.field_name,
+                original_text=item.original_text,
+                source_reference=src_ref,
+            )
+            ckey = build_canonical_member_key(item.member_id, item.member_type, level)
+            ev_hash = compute_evidence_hash(
+                project_id=project_id,
+                document_id=doc.id,
+                canonical_member_key=ckey,
+                field_name=item.field_name,
+                normalized_value=norm_val or str(item.field_value or ""),
+                source_reference=src_ref,
+                extraction_version=ext_ver,
+            )
+            exact_key = (
+                (item.member_id or "").strip().upper() or None,
+                item.field_name,
+                item.field_value,
+                src_ref,
+            )
+            existing = by_exact_tuple.get(exact_key) or by_ev_hash.get(ev_hash)
             if existing:
                 if item_method == "merged_extraction" and existing.extraction_method != "merged_extraction":
                     existing.extraction_method = "merged_extraction"
@@ -848,33 +965,44 @@ class StructuralWorkflowRunner:
                     existing.drawing_number = structured.drawing_number
                 if structured.revision and not existing.revision:
                     existing.revision = structured.revision
+                if not existing.evidence_hash:
+                    existing.evidence_hash = ev_hash
+                if not existing.canonical_member_key:
+                    existing.canonical_member_key = ckey
+                if pos and not existing.reinforcement_position:
+                    existing.reinforcement_position = pos
+                if zone and not existing.reinforcement_zone:
+                    existing.reinforcement_zone = zone
                 continue
-            norm_val, norm_unit = compute_normalized_value(
-                item.field_name, item.field_value, item.unit
+            rec_obj = ExtractedRecord(
+                project_id=project_id,
+                owner_id=owner_id,
+                document_id=doc.id,
+                member_id=item.member_id,
+                member_type=item.member_type,
+                field_name=item.field_name,
+                field_value=item.field_value,
+                unit=item.unit,
+                normalized_value=norm_val,
+                normalized_unit=norm_unit,
+                level=level,
+                reinforcement_position=pos,
+                reinforcement_zone=zone,
+                canonical_member_key=ckey,
+                evidence_hash=ev_hash,
+                drawing_number=structured.drawing_number,
+                revision=structured.revision,
+                source_reference=src_ref,
+                original_text=item.original_text,
+                extraction_method=item_method,
+                confidence=item.confidence,
+                verification_status="unverified",
+                is_inferred=item.is_inferred,
+                notes=item.evidence_notes,
             )
-            self.db.add(
-                ExtractedRecord(
-                    project_id=project_id,
-                    owner_id=owner_id,
-                    document_id=doc.id,
-                    member_id=item.member_id,
-                    member_type=item.member_type,
-                    field_name=item.field_name,
-                    field_value=item.field_value,
-                    unit=item.unit,
-                    normalized_value=norm_val,
-                    normalized_unit=norm_unit,
-                    drawing_number=structured.drawing_number,
-                    revision=structured.revision,
-                    source_reference=src_ref,
-                    original_text=item.original_text,
-                    extraction_method=item_method,
-                    confidence=item.confidence,
-                    verification_status="unverified",
-                    is_inferred=item.is_inferred,
-                    notes=item.evidence_notes,
-                )
-            )
+            self.db.add(rec_obj)
+            by_exact_tuple[exact_key] = rec_obj
+            by_ev_hash[ev_hash] = rec_obj
             doc_created += 1
 
         ai_count = int(structured.ai_extracted_count or 0)

@@ -1,4 +1,5 @@
 from app.models.engineering import (
+    EngineeringPropertyReview,
     ExtractedRecord,
     MissingInformation,
     ReinforcementRecord,
@@ -28,6 +29,7 @@ __all__ = [
     "DocumentChunk",
     "DocumentVersion",
     "EmbeddingRecord",
+    "EngineeringPropertyReview",
     "ExtractedRecord",
     "GeneratedDrawing",
     "GeneratedSchedule",

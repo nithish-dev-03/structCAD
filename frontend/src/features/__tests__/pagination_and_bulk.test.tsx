@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DocumentAnalysisPage } from "@/features/extraction/DocumentAnalysisPage";
 import { DocumentUploadPage } from "@/features/documents/DocumentUploadPage";
+import { ValidationPage } from "@/features/validation/ValidationPage";
 import { ProcessingWorkspacePage } from "@/features/processing/ProcessingWorkspacePage";
 import { useAuthStore } from "@/stores/authStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -470,6 +471,108 @@ describe("Server-Side Pagination & Cross-Page Bulk Selection", () => {
       expect(dlSpy).toHaveBeenCalledWith(
         expect.stringContaining("/projects/proj-1/analysis-report/pdf?task_type=beam_reinforcement_detail"),
         expect.stringContaining("complete_analysis_report.pdf")
+      );
+    });
+  });
+
+  it("renders conflict group context, missing-field explanations, and alias approval on ValidationPage", async () => {
+    const apiSpy = vi.spyOn(apiClient, "apiRequest").mockImplementation(async (path: string, opts?: RequestInit) => {
+      if (path.includes("/approve-alias") && opts?.method === "POST") {
+        return {
+          member_id: "C1",
+          canonical_key: "column:C1",
+          member_type: "column",
+          member_type_label: "Column",
+          aliases: [{ alias: "C1", target_member_id: "C-C1-GF", status: "approved" }],
+          classification_source: "alias_approved:pe@test.io",
+          classification_confidence: 1,
+          classification_status: "confirmed",
+          supporting_sources: ["column_schedule.xlsx"],
+          review_status: "approved",
+          needs_human_review: false,
+        };
+      }
+      if (path.includes("/validation")) {
+        return {
+          project_id: "proj-1",
+          task_type: "column_reinforcement_detail",
+          overall_status: "Conflicting Data",
+          available_inputs: ["width"],
+          required_inputs: ["width", "length"],
+          missing_items: [
+            {
+              id: "m-1",
+              project_id: "proj-1",
+              task_type: "column_reinforcement_detail",
+              member_id: "C1",
+              field_name: "width",
+              severity: "critical",
+              description: "Column section width (mm) is required.",
+              is_resolved: false,
+              resolution_source: null,
+              created_at: "2026-12-21T10:00:00Z",
+            },
+          ],
+          validation_results: [
+            {
+              id: "vr-1",
+              project_id: "proj-1",
+              task_type: "column_reinforcement_detail",
+              member_id: "C-A1-GF",
+              rule_code: "CROSS_DOC_CONFLICT",
+              status: "conflict",
+              message: "Conflicting values for C-A1-GF.tie_spacing [tie, confinement]: 100 vs 150",
+              details: {
+                group: {
+                  canonical_member_key: "column:C-A1-GF@GF",
+                  reinforcement_position: "tie",
+                  reinforcement_zone: "confinement",
+                  level: "GF",
+                },
+                values: [
+                  { record_id: "r1", value: "100", unit: "mm", source: "sched.xlsx" },
+                  { record_id: "r2", value: "150", unit: "mm", source: "bbs.xlsx" },
+                ],
+              },
+              created_at: "2026-12-21T10:00:00Z",
+            },
+          ],
+          conflict_count: 1,
+          project_conflict_groups_count: 4,
+          duplicate_evidence_count: 2,
+          unverified_count: 1,
+          missing_field_explanations: [
+            {
+              missing_field: "width",
+              expected_member: "C1",
+              expected_member_type: "column",
+              candidate_member: "C-C1-GF",
+              candidate_member_type: "column",
+              candidate_value: "450 mm",
+              candidate_source: "column_schedule.xlsx",
+              mapping_status: "unmapped_candidate",
+              can_approve_alias: true,
+              reason_not_accepted: "No engineer-approved alias mapping links C1 to C-C1-GF.",
+            },
+          ],
+        };
+      }
+      return [];
+    });
+
+    renderPage(<ValidationPage />);
+    expect(await screen.findByText(/Project-wide: 4/i)).toBeInTheDocument();
+    expect(screen.getByText(/Dup\. ignored: 2/i)).toBeInTheDocument();
+    expect(screen.getByText(/Pos: tie/i)).toBeInTheDocument();
+    expect(screen.getByText(/Zone: confinement/i)).toBeInTheDocument();
+    expect(screen.getByText(/Level: GF/i)).toBeInTheDocument();
+    expect(screen.getByText(/Related Candidate Mappings/i)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /approve alias mapping/i }));
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(
+        "/projects/proj-1/members/C1/approve-alias",
+        expect.objectContaining({ method: "POST" })
       );
     });
   });

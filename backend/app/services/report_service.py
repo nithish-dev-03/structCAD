@@ -339,21 +339,43 @@ async def generate_complete_analysis_pdf(
     task_label = TASK_COMPATIBILITY_REGISTRY.get(task_type, {}).get("label", task_type)
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    verified_count = sum(1 for r in records if r.verification_status == "verified")
-    unverified_count = sum(1 for r in records if r.verification_status == "unverified")
-    conflicting_rec_count = sum(1 for r in records if r.verification_status == "conflicting")
-    rejected_rec_count = sum(1 for r in records if r.verification_status == "rejected")
+    record_metrics = validation_summary.get("record_metrics") or {}
+    verified_count = int(
+        record_metrics.get("verified_records", sum(1 for r in records if r.verification_status == "verified"))
+    )
+    unverified_fields_count = int(
+        validation_summary.get("unverified_fields_count", validation_summary.get("unverified_count") or 0)
+    )
+    unverified_count = int(
+        record_metrics.get("unverified_records", sum(1 for r in records if r.verification_status == "unverified"))
+    )
+    rejected_rec_count = int(
+        record_metrics.get("rejected_records", sum(1 for r in records if r.verification_status == "rejected"))
+    )
     chunk_succeeded = sum(1 for c in chunks if c.status == "succeeded")
-    chunk_incomplete = sum(
-        1
-        for c in chunks
-        if c.status in {"failed", "retry_pending", "blocked_by_quota", "processing", "pending"}
+    chunk_incomplete = int(
+        validation_summary.get(
+            "incomplete_chunks_count",
+            sum(
+                1
+                for c in chunks
+                if c.status in {"failed", "retry_pending", "blocked_by_quota", "processing", "pending"}
+            ),
+        )
     )
 
     missing_items = list(validation_summary.get("missing_items") or [])
     validation_results = list(validation_summary.get("validation_results") or [])
     cls_review_items = list(validation_summary.get("members_needing_classification_review") or [])
     conflict_count = int(validation_summary.get("conflict_count") or 0)
+    duplicate_evidence_count = int(validation_summary.get("duplicate_evidence_count") or 0)
+    participating_conflict_records_count = int(
+        validation_summary.get("participating_conflict_records_count") or 0
+    )
+    project_conflict_groups_count = int(
+        validation_summary.get("project_conflict_groups_count") or conflict_count
+    )
+    missing_explanations = list(validation_summary.get("missing_field_explanations") or [])
 
     is_ready = overall_status == "Ready for Generation"
     banner_bg = "#ecfdf5" if is_ready else "#fef2f2"
@@ -404,17 +426,17 @@ async def generate_complete_analysis_pdf(
     <td><div class="kpi-val">{len(docs)}</div><div class="kpi-lbl">Documents</div></td>
     <td><div class="kpi-val">{chunk_succeeded}/{len(chunks)}</div><div class="kpi-lbl">Chunks OK (Inc: {chunk_incomplete})</div></td>
     <td><div class="kpi-val">{len(all_member_codes)}</div><div class="kpi-lbl">Members</div></td>
-    <td><div class="kpi-val">{len(records)}</div><div class="kpi-lbl">Extracted Records</div></td>
-    <td><div class="kpi-val" style="color:#b91c1c;">{conflict_count}</div><div class="kpi-lbl">Active Conflicts</div></td>
+    <td><div class="kpi-val">{len(records)}</div><div class="kpi-lbl">Total Records</div></td>
+    <td><div class="kpi-val" style="color:#b91c1c;">{conflict_count}</div><div class="kpi-lbl">Task Conflict Groups (Proj: {project_conflict_groups_count})</div></td>
     <td><div class="kpi-val" style="color:#b45309;">{len(missing_items)}</div><div class="kpi-lbl">Missing Fields</div></td>
   </tr>
   <tr>
     <td><div class="kpi-val" style="color:#15803d;">{verified_count}</div><div class="kpi-lbl">Verified Records</div></td>
-    <td><div class="kpi-val" style="color:#b45309;">{unverified_count}</div><div class="kpi-lbl">Unverified Records</div></td>
-    <td><div class="kpi-val" style="color:#b91c1c;">{conflicting_rec_count}</div><div class="kpi-lbl">Conflicting Records</div></td>
+    <td><div class="kpi-val" style="color:#b45309;">{unverified_fields_count}</div><div class="kpi-lbl">Unverified Fields (Recs: {unverified_count})</div></td>
     <td><div class="kpi-val" style="color:#64748b;">{rejected_rec_count}</div><div class="kpi-lbl">Rejected Records</div></td>
-    <td><div class="kpi-val">{len(bbs_rows)}</div><div class="kpi-lbl">Generated BBS Rows</div></td>
-    <td><div class="kpi-val">{len(drawings)}</div><div class="kpi-lbl">Generated Drawings</div></td>
+    <td><div class="kpi-val" style="color:#b91c1c;">{participating_conflict_records_count}</div><div class="kpi-lbl">Conflict Records</div></td>
+    <td><div class="kpi-val">{duplicate_evidence_count}</div><div class="kpi-lbl">Duplicate Evidence</div></td>
+    <td><div class="kpi-val">{len(bbs_rows)} / {len(drawings)}</div><div class="kpi-lbl">BBS / Drawings</div></td>
   </tr>
 </table>
 """
@@ -580,7 +602,7 @@ async def generate_complete_analysis_pdf(
                 if code in compat_by_id:
                     task_eval = f"Compatible — {compat_by_id[code].get('status', '')}"
                 elif code in excluded_by_id:
-                    task_eval = f"Excluded — {excluded_by_id[code].get('reason', '')}"
+                    task_eval = f"Excluded — {excluded_by_id[code].get('exclusion_reason', '')}"
                 else:
                     task_eval = "Pending Classification Review" if cls.needs_human_review else "Not in selected task scope"
                 grades = f"{(reg.concrete_grade if reg and reg.concrete_grade else '—')} / {(reg.steel_grade if reg and reg.steel_grade else '—')}"
@@ -638,11 +660,29 @@ async def generate_complete_analysis_pdf(
     ]
 
     if conflict_vr:
-        parts.append(f"<h3>Detailed Conflicts ({len(conflict_vr)})</h3>")
+        parts.append(
+            f"<h3>Detailed Conflict Groups ({len(conflict_vr)} groups, {participating_conflict_records_count} participating records, {duplicate_evidence_count} duplicate evidence ignored as conflicts)</h3>"
+        )
         for idx, cvr in enumerate(conflict_vr, start=1):
+            grp = (
+                cvr.details.get("group")
+                if isinstance(cvr.details, dict) and isinstance(cvr.details.get("group"), dict)
+                else {}
+            )
+            ctx_tags = " ".join(
+                f"[{t}]"
+                for t in [
+                    grp.get("canonical_member_key"),
+                    grp.get("reinforcement_position"),
+                    grp.get("reinforcement_zone"),
+                    grp.get("level"),
+                ]
+                if t
+            )
             parts.append(
                 f'<div class="conflict-box">'
-                f'<strong>Conflict #{idx}: {_esc(cvr.member_id or "PROJECT")}</strong> — {_esc(cvr.message)}'
+                f'<strong>Conflict Group #{idx}: {_esc(cvr.member_id or "PROJECT")}</strong> '
+                f'<span class="muted">{_esc(ctx_tags)}</span> — {_esc(cvr.message)}'
             )
             values_list = (
                 cvr.details.get("values")
@@ -720,6 +760,28 @@ async def generate_complete_analysis_pdf(
         parts.append("</tbody></table>")
     else:
         parts.append('<p class="muted">No missing required inputs reported for compatible members in this task.</p>')
+
+    if missing_explanations:
+        parts.append(
+            f"<h3>Related Candidate Member Mapping Explanations ({len(missing_explanations)})</h3>"
+            "<table><thead><tr>"
+            "<th>Expected Member</th><th>Missing Field</th><th>Candidate Member</th>"
+            "<th>Candidate Value &amp; Source</th><th>Mapping Status</th><th>Why Not Auto-Accepted</th>"
+            "</tr></thead><tbody>"
+        )
+        for mex in missing_explanations:
+            cand_val_src = f"{mex.get('candidate_value') or '—'} ({mex.get('candidate_source') or '—'})"
+            parts.append(
+                "<tr>"
+                f"<td class=\"mono\">{_esc(mex.get('expected_member'))}</td>"
+                f"<td class=\"mono\">{_esc(mex.get('missing_field'))}</td>"
+                f"<td class=\"mono\">{_esc(mex.get('candidate_member'))} <span class=\"muted\">({_esc(mex.get('candidate_member_type'))})</span></td>"
+                f"<td class=\"mono\">{_esc(cand_val_src)}</td>"
+                f"<td>{_status_badge(mex.get('mapping_status'))}</td>"
+                f"<td>{_esc(mex.get('reason_not_accepted'))}</td>"
+                "</tr>"
+            )
+        parts.append("</tbody></table>")
 
     # Section 6: Complete Extracted Engineering Records (batched cleanly so large projects render fast!)
     parts.append(f"<h2>6. Complete Extracted Engineering Records ({len(records)})</h2>")

@@ -18,7 +18,8 @@ class ExtractedFieldItem(BaseModel):
     field_name: str = Field(
         description=(
             "Canonical engineering field name, e.g. width, depth, length, thickness, span, clear_cover, "
-            "concrete_grade, steel_grade, bottom_bar_diameter, bottom_bar_spacing, bottom_bar_quantity, "
+            "concrete_grade, steel_grade, longitudinal_bar_diameter, longitudinal_bar_quantity, "
+            "tie_diameter, tie_spacing, bottom_bar_diameter, bottom_bar_spacing, bottom_bar_quantity, "
             "top_bar_diameter, top_bar_spacing, top_bar_quantity, stirrup_diameter, stirrup_spacing, "
             "bar_mark, shape_code, cut_length, bar_quantity, bbs_bar_diameter."
         )

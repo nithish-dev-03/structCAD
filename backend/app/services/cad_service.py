@@ -397,15 +397,16 @@ class CadOrchestrationService:
         project_default_units: str = "mm",
     ) -> tuple[ColumnDetailIR, dict[str, float], dict[str, ReinforcementSpec]]:
         width_mm = CadOrchestrationService._req_mm(fields, "width", member_id, project_default_units)
-        depth_mm = CadOrchestrationService._req_mm(fields, "length", member_id, project_default_units)
+        depth_mm = CadOrchestrationService._req_mm(fields, "depth", member_id, project_default_units)
         cover_mm = CadOrchestrationService._req_mm(fields, "clear_cover", member_id, project_default_units)
         bar_dia = CadOrchestrationService._req_mm(
-            fields, "bottom_bar_diameter", member_id, project_default_units
+            fields, "longitudinal_bar_diameter", member_id, project_default_units
         )
-        bar_qty = CadOrchestrationService._opt_int(fields, "bar_quantity")
+        bar_qty = CadOrchestrationService._opt_int(fields, "longitudinal_bar_quantity")
         if bar_qty is None or bar_qty < 4:
             raise HTTPException(
-                status_code=422, detail=f"Column '{member_id}' requires verified 'bar_quantity' >= 4."
+                status_code=422,
+                detail=f"Column '{member_id}' requires verified 'longitudinal_bar_quantity' >= 4.",
             )
         tie_dia = CadOrchestrationService._req_mm(
             fields, "tie_diameter", member_id, project_default_units
@@ -423,7 +424,7 @@ class CadOrchestrationService:
             quantity=bar_qty,
             quantity_source="source_provided",
             cut_length_mm=CadOrchestrationService._opt_mm(fields, "cut_length", project_default_units),
-            source=fields["bottom_bar_diameter"].source_reference or "verified_input",
+            source=fields["longitudinal_bar_diameter"].source_reference or "verified_input",
             verification_status="verified",
         )
         col_ir = ColumnDetailIR(

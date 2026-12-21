@@ -43,6 +43,7 @@ STRICT SECURITY & ENGINEERING RULES:
    - "2L-T10@150": 2-legged stirrup/link diameter 10 mm @ spacing 150 mm
    - "300 x 600" or "300/600": cross-section width x depth (mm) for beams/columns, or width x length for footings
    - "C2A-250X700": column C2A section width 250 mm, depth 700 mm
+   - Columns / piers: use canonical fields width, depth, clear_cover, longitudinal_bar_diameter, longitudinal_bar_quantity, tie_diameter, tie_spacing (do NOT map column main bars to bottom_bar_diameter)
    - "18@T20": 18 bars of diameter 20 mm
    - "M30" / "C30/37": concrete grade; "Fe500" / "B500B": steel grade
    - BS 8666 BBS table rows: preserve bar_mark, bbs_bar_diameter, shape_code, cut_length, bar_quantity, bars_per_member

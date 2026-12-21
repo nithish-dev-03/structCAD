@@ -1,6 +1,8 @@
 from collections import defaultdict
 from dataclasses import dataclass
 
+from app.engineering.field_normalization import normalize_engineering_field_name
+from app.engineering.member_taxonomy import extract_reinforcement_context
 from app.engineering.units import (
     COUNT_FIELDS,
     DIMENSIONAL_FIELDS,
@@ -92,14 +94,42 @@ def reconcile_extractions(
     ai_count = len(tagged_ai)
     det_count = len(tagged_det)
 
-    grouped_ai: dict[tuple[str, str], list[ExtractedFieldItem]] = defaultdict(list)
-    grouped_det: dict[tuple[str, str], list[ExtractedFieldItem]] = defaultdict(list)
+    grouped_ai: dict[tuple[str, str, str, str], list[ExtractedFieldItem]] = defaultdict(list)
+    grouped_det: dict[tuple[str, str, str, str], list[ExtractedFieldItem]] = defaultdict(list)
 
     for it in tagged_ai:
-        key = ((it.member_id or "PROJECT").strip().upper(), it.field_name.strip().lower())
+        norm_field = normalize_engineering_field_name(
+            it.field_name,
+            member_type=it.member_type,
+            original_text=it.original_text,
+            source_reference=it.source_reference,
+        )
+        pos, zone = extract_reinforcement_context(
+            norm_field, original_text=it.original_text, source_reference=it.source_reference
+        )
+        key = (
+            (it.member_id or "PROJECT").strip().upper(),
+            norm_field,
+            pos or "",
+            zone or "",
+        )
         grouped_ai[key].append(it)
     for it in tagged_det:
-        key = ((it.member_id or "PROJECT").strip().upper(), it.field_name.strip().lower())
+        norm_field = normalize_engineering_field_name(
+            it.field_name,
+            member_type=it.member_type,
+            original_text=it.original_text,
+            source_reference=it.source_reference,
+        )
+        pos, zone = extract_reinforcement_context(
+            norm_field, original_text=it.original_text, source_reference=it.source_reference
+        )
+        key = (
+            (it.member_id or "PROJECT").strip().upper(),
+            norm_field,
+            pos or "",
+            zone or "",
+        )
         grouped_det[key].append(it)
 
     all_keys = list(dict.fromkeys([*grouped_ai.keys(), *grouped_det.keys()]))
@@ -107,9 +137,9 @@ def reconcile_extractions(
     reconciled_count = 0
     conflict_count = 0
 
-    for m_key, f_key in all_keys:
-        ai_group = grouped_ai.get((m_key, f_key), [])
-        det_group = grouped_det.get((m_key, f_key), [])
+    for m_key, f_key, pos_key, zone_key in all_keys:
+        ai_group = grouped_ai.get((m_key, f_key, pos_key, zone_key), [])
+        det_group = grouped_det.get((m_key, f_key, pos_key, zone_key), [])
 
         if f_key in MULTI_VALUE_RECONCILE_FIELDS:
             det_by_val: dict[str, ExtractedFieldItem] = {}
@@ -171,6 +201,7 @@ def reconcile_extractions(
                     final_items.append(
                         ait.model_copy(
                             update={
+                                "field_name": f_key,
                                 "member_type": dit.member_type if ait.member_type in {None, "unknown"} else ait.member_type,
                                 "extraction_method": "merged_extraction",
                                 "confidence": max(float(ait.confidence or 0.75), float(dit.confidence or 0.9)),

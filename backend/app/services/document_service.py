@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,13 @@ from app.document_processors.classifier import (
     validate_file_magic_and_extension,
 )
 from app.document_processors.registry import ProcessorRegistry
-from app.extraction.chunk_manager import compute_normalized_value
+from app.engineering.member_taxonomy import (
+    build_canonical_member_key,
+    compute_evidence_hash,
+    extract_member_level,
+    extract_reinforcement_context,
+)
+from app.extraction.chunk_manager import compute_extraction_version, compute_normalized_value
 from app.models.engineering import ExtractedRecord
 from app.models.project import Document, DocumentChunk, DocumentVersion
 from app.repositories.project_repo import ProjectRepository
@@ -164,6 +171,7 @@ class DocumentService:
                     )
                 )
         existing_keys: set[tuple[str | None, str, str | None, str | None]] = set()
+        existing_hashes: set[str] = set()
         existing_rows = (
             await db.scalars(
                 select(ExtractedRecord).where(
@@ -173,16 +181,52 @@ class DocumentService:
             )
         ).all()
         for er in existing_rows:
-            existing_keys.add((er.member_id, er.field_name, er.field_value, er.source_reference))
+            existing_keys.add(
+                (
+                    (er.member_id or "").strip().upper() or None,
+                    er.field_name,
+                    er.normalized_value or er.field_value,
+                    er.source_reference,
+                )
+            )
+            if er.evidence_hash:
+                existing_hashes.add(er.evidence_hash)
 
+        ext_ver = compute_extraction_version()
         for cand in parsed.structured_candidates:
-            key = (cand.member_id, cand.field_name, cand.field_value, cand.source_reference)
-            if key in existing_keys:
-                continue
-            existing_keys.add(key)
             norm_val, norm_unit = compute_normalized_value(
                 cand.field_name, cand.field_value, cand.unit
             )
+            level = extract_member_level(
+                cand.member_id,
+                source_reference=cand.source_reference,
+                original_text=cand.original_text,
+            )
+            pos, zone = extract_reinforcement_context(
+                cand.field_name,
+                original_text=cand.original_text,
+                source_reference=cand.source_reference,
+            )
+            ckey = build_canonical_member_key(cand.member_id, cand.member_type, level)
+            ev_hash = compute_evidence_hash(
+                project_id=project_id,
+                document_id=document_id,
+                canonical_member_key=ckey,
+                field_name=cand.field_name,
+                normalized_value=norm_val or str(cand.field_value or ""),
+                source_reference=cand.source_reference,
+                extraction_version=ext_ver,
+            )
+            key = (
+                (cand.member_id or "").strip().upper() or None,
+                cand.field_name,
+                norm_val or cand.field_value,
+                cand.source_reference,
+            )
+            if key in existing_keys or ev_hash in existing_hashes:
+                continue
+            existing_keys.add(key)
+            existing_hashes.add(ev_hash)
             db.add(
                 ExtractedRecord(
                     project_id=project_id,
@@ -195,6 +239,11 @@ class DocumentService:
                     unit=cand.unit,
                     normalized_value=norm_val,
                     normalized_unit=norm_unit,
+                    level=level,
+                    reinforcement_position=pos,
+                    reinforcement_zone=zone,
+                    canonical_member_key=ckey,
+                    evidence_hash=ev_hash,
                     source_reference=cand.source_reference,
                     original_text=cand.original_text,
                     extraction_method=cand.extraction_method,
@@ -411,7 +460,10 @@ class DocumentService:
         verification_status: str | None = None,
         is_inferred: bool | None = None,
         member_id: str | None = None,
+        member_type: str | None = None,
         field_name: str | None = None,
+        document_id: str | None = None,
+        extraction_method: str | None = None,
     ) -> list[Any]:
         clauses: list[Any] = [
             ExtractedRecord.project_id == project_id,
@@ -428,13 +480,22 @@ class DocumentService:
                 )
             )
         if verification_status and verification_status.strip() and verification_status.strip().lower() != "all":
-            clauses.append(ExtractedRecord.verification_status == verification_status.strip())
+            vs = verification_status.strip()
+            if vs == "conflict":
+                vs = "conflicting"
+            clauses.append(ExtractedRecord.verification_status == vs)
         if is_inferred is not None:
             clauses.append(ExtractedRecord.is_inferred.is_(bool(is_inferred)))
         if member_id and member_id.strip():
             clauses.append(func.upper(ExtractedRecord.member_id) == member_id.strip().upper())
+        if member_type and member_type.strip() and member_type.strip().lower() != "all":
+            clauses.append(ExtractedRecord.member_type == member_type.strip())
         if field_name and field_name.strip():
             clauses.append(ExtractedRecord.field_name == field_name.strip())
+        if document_id and document_id.strip() and document_id.strip().lower() != "all":
+            clauses.append(ExtractedRecord.document_id == document_id.strip())
+        if extraction_method and extraction_method.strip() and extraction_method.strip().lower() != "all":
+            clauses.append(ExtractedRecord.extraction_method == extraction_method.strip())
         return clauses
 
     @staticmethod
@@ -449,7 +510,10 @@ class DocumentService:
         verification_status: str | None = None,
         is_inferred: bool | None = None,
         member_id: str | None = None,
+        member_type: str | None = None,
         field_name: str | None = None,
+        document_id: str | None = None,
+        extraction_method: str | None = None,
     ) -> tuple[list[ExtractedRecord], PaginationMeta, dict[str, Any]]:
         await ProjectRepository.get_owned(db, project_id, owner_id)
         clauses = DocumentService.build_extraction_filters(
@@ -459,7 +523,10 @@ class DocumentService:
             verification_status=verification_status,
             is_inferred=is_inferred,
             member_id=member_id,
+            member_type=member_type,
             field_name=field_name,
+            document_id=document_id,
+            extraction_method=extraction_method,
         )
         stmt = (
             select(ExtractedRecord)
@@ -509,6 +576,7 @@ class DocumentService:
         project_id: str,
         owner_id: str,
         payload: BulkExtractionStatusUpdate,
+        actor_email: str | None = None,
     ) -> dict[str, Any]:
         """Process bulk verification/status updates safely in chunks inside a single transaction."""
         await ProjectRepository.get_owned(db, project_id, owner_id)
@@ -525,7 +593,10 @@ class DocumentService:
                 verification_status=f.verification_status if f else None,
                 is_inferred=f.is_inferred if f else None,
                 member_id=f.member_id if f else None,
+                member_type=f.member_type if f else None,
                 field_name=f.field_name if f else None,
+                document_id=f.document_id if f else None,
+                extraction_method=f.extraction_method if f else None,
             )
             matching_count = int(
                 (await db.scalar(select(func.count(ExtractedRecord.id)).where(*clauses))) or 0
@@ -571,9 +642,16 @@ class DocumentService:
                 )
             unique_ids = list(dict.fromkeys(payload.record_ids))
 
-        values_to_set: dict[str, object] = {"verification_status": payload.verification_status}
+        values_to_set: dict[str, object] = {
+            "verification_status": payload.verification_status,
+            "reviewed_by_user_id": owner_id,
+            "reviewed_by": actor_email,
+            "reviewed_at": datetime.now(timezone.utc),
+        }
         if payload.notes is not None:
             values_to_set["notes"] = payload.notes
+        if payload.review_reason is not None:
+            values_to_set["review_reason"] = payload.review_reason
 
         updated_count = 0
         chunk_count = 0

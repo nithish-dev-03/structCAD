@@ -34,6 +34,7 @@ def test_alembic_upgrade_head_creates_all_tables(tmp_path: Path):
         "document_chunks",
         "extraction_chunks",
         "embeddings",
+        "engineering_property_reviews",
         "extracted_records",
         "structural_members",
         "reinforcement_records",
@@ -60,7 +61,19 @@ def test_alembic_upgrade_head_creates_all_tables(tmp_path: Path):
         "ix_documents_project_cat_status",
     }.issubset(doc_indexes)
     ext_cols = {c["name"] for c in inspector.get_columns("extracted_records")}
-    assert {"normalized_value", "normalized_unit", "drawing_number", "revision"}.issubset(ext_cols)
+    assert {
+        "normalized_value",
+        "normalized_unit",
+        "drawing_number",
+        "revision",
+        "level",
+        "reinforcement_position",
+        "reinforcement_zone",
+        "canonical_member_key",
+        "evidence_hash",
+    }.issubset(ext_cols)
+    mem_cols = {c["name"] for c in inspector.get_columns("structural_members")}
+    assert {"canonical_key", "level", "drawing_id", "revision", "aliases_json"}.issubset(mem_cols)
 
     command.downgrade(alembic_cfg, "0001_initial_schema")
     command.upgrade(alembic_cfg, "head")

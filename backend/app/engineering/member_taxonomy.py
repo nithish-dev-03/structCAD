@@ -1,3 +1,4 @@
+import hashlib
 import re
 from collections import defaultdict
 from typing import Any, Literal, Optional
@@ -283,29 +284,53 @@ MEMBER_REQUIRED_FIELDS: dict[str, list[FieldSpecTuple]] = {
     ],
     "column": [
         ("width", "Column section width (mm) is required.", ("width",)),
-        ("length", "Column section depth (mm) is required.", ("length",)),
+        ("depth", "Column section depth (mm) is required.", ("depth", "length")),
         ("clear_cover", "Column clear cover (mm) is required.", ("clear_cover",)),
         (
-            "bottom_bar_diameter",
+            "longitudinal_bar_diameter",
             "Longitudinal bar diameter (mm) is required.",
-            ("bottom_bar_diameter", "bar_diameter"),
+            ("longitudinal_bar_diameter", "main_bar_diameter"),
         ),
-        ("bar_quantity", "Longitudinal bar count (>= 4) is required.", ("bar_quantity",)),
-        ("tie_diameter", "Column tie/stirrup diameter (mm) is required.", ("tie_diameter",)),
-        ("tie_spacing", "Column tie/stirrup spacing (mm) is required.", ("tie_spacing",)),
+        (
+            "longitudinal_bar_quantity",
+            "Longitudinal bar count (>= 4) is required.",
+            ("longitudinal_bar_quantity", "main_bar_quantity"),
+        ),
+        (
+            "tie_diameter",
+            "Column tie/stirrup diameter (mm) is required.",
+            ("tie_diameter", "stirrup_diameter"),
+        ),
+        (
+            "tie_spacing",
+            "Column tie/stirrup spacing (mm) is required.",
+            ("tie_spacing", "stirrup_spacing"),
+        ),
     ],
     "pier": [
         ("width", "Pier section width or diameter (mm) is required.", ("width", "diameter")),
-        ("length", "Pier section depth or diameter (mm) is required.", ("length", "diameter")),
+        ("depth", "Pier section depth or diameter (mm) is required.", ("depth", "length", "diameter")),
         ("clear_cover", "Pier concrete clear cover (mm) is required.", ("clear_cover",)),
         (
-            "bottom_bar_diameter",
+            "longitudinal_bar_diameter",
             "Pier longitudinal bar diameter (mm) is required.",
-            ("bottom_bar_diameter", "bar_diameter"),
+            ("longitudinal_bar_diameter", "main_bar_diameter"),
         ),
-        ("bar_quantity", "Pier longitudinal bar count is required.", ("bar_quantity",)),
-        ("tie_diameter", "Pier transverse tie diameter (mm) is required.", ("tie_diameter",)),
-        ("tie_spacing", "Pier tie/confinement spacing (mm) is required.", ("tie_spacing",)),
+        (
+            "longitudinal_bar_quantity",
+            "Pier longitudinal bar count is required.",
+            ("longitudinal_bar_quantity", "main_bar_quantity"),
+        ),
+        (
+            "tie_diameter",
+            "Pier transverse tie diameter (mm) is required.",
+            ("tie_diameter", "stirrup_diameter"),
+        ),
+        (
+            "tie_spacing",
+            "Pier tie/confinement spacing (mm) is required.",
+            ("tie_spacing", "stirrup_spacing"),
+        ),
     ],
     "pile_cap": [
         ("width", "Pile cap plan width (mm) is required.", ("width",)),
@@ -481,7 +506,9 @@ class ClassificationEvidence(BaseModel):
 
 class MemberClassificationResult(BaseModel):
     member_id: str
+    canonical_key: Optional[str] = None
     member_type: CanonicalMemberType
+    level: Optional[str] = None
     confidence: float = Field(ge=0.0, le=1.0)
     is_ambiguous: bool = False
     needs_human_review: bool = False
@@ -497,6 +524,259 @@ class MemberClassificationResult(BaseModel):
     review_reason: Optional[str] = None
 
 
+_GENERIC_LAYER_SCOPE_TOKENS: set[str] = {
+    "DEFAULT",
+    "PROJECT",
+    "UNSPECIFIED",
+    "COLUMN",
+    "COLUMNS",
+    "BEAM",
+    "BEAMS",
+    "FOOTING",
+    "FOOTINGS",
+    "SLAB",
+    "SLABS",
+    "GIRDER",
+    "GIRDERS",
+    "PIER",
+    "PIERS",
+    "ABUTMENT",
+    "ABUTMENTS",
+    "STAIRCASE",
+    "STAIRCASES",
+    "GRID",
+    "GRIDS",
+    "LAYER",
+    "REINFORCEMENT",
+    "STRUCTURAL",
+}
+
+_LEVEL_SUFFIX_RE = re.compile(
+    r"[\-_](GF|FF|SF|TF|TERRACE|FOUNDATION|ROOF|BASEMENT|B\d+|L\d+)$",
+    re.IGNORECASE,
+)
+_LEVEL_INFIX_RE = re.compile(
+    r"^(?:BAL|S\d+|SLAB)[\-_](GF|FF|SF|TF|TERRACE|FOUNDATION|ROOF|B\d+|L\d+)[\-_]",
+    re.IGNORECASE,
+)
+_LEVEL_TEXT_RE = re.compile(
+    r"\b(?:floor|level)\s*[:=]\s*([A-Za-z0-9_-]{2,24})\b",
+    re.IGNORECASE,
+)
+
+
+def extract_member_level(
+    member_id: Optional[str],
+    *,
+    source_reference: Optional[str] = None,
+    original_text: Optional[str] = None,
+) -> Optional[str]:
+    """Extract explicit floor/level label when present in ID or source text (never guessed)."""
+    clean_id = (member_id or "").strip().upper()
+    m_suf = _LEVEL_SUFFIX_RE.search(clean_id)
+    if m_suf:
+        return m_suf.group(1).upper()
+    m_inf = _LEVEL_INFIX_RE.search(clean_id)
+    if m_inf:
+        return m_inf.group(1).upper()
+    if original_text:
+        m_txt = _LEVEL_TEXT_RE.search(original_text)
+        if m_txt:
+            return m_txt.group(1).upper()
+    if source_reference:
+        m_src = _LEVEL_SUFFIX_RE.search(source_reference.split("#")[0].split("!")[0])
+        if m_src:
+            return m_src.group(1).upper()
+    return None
+
+
+def extract_reinforcement_context(
+    field_name: str,
+    *,
+    original_text: Optional[str] = None,
+    source_reference: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Derive explicit (reinforcement_position, reinforcement_zone) from field name and evidence text."""
+    fn = (field_name or "").strip().lower()
+    loc_text = f"{original_text or ''} {source_reference or ''}".lower()
+
+    position: Optional[str] = None
+    zone: Optional[str] = None
+
+    if fn.startswith("top_") or "main top" in loc_text or "top ew" in loc_text or "top ns" in loc_text or "top mesh" in loc_text:
+        position = "top"
+    elif fn.startswith("bottom_") or "bottom ew" in loc_text or "bottom ns" in loc_text or "main bot" in loc_text or "bottom mesh" in loc_text:
+        position = "bottom"
+    elif fn.startswith(("side_face", "side_bar")):
+        position = "side_face"
+    elif fn.startswith(("stirrup_", "tie_")) or "stirrup" in loc_text or "confinement" in fn or "ties" in loc_text:
+        position = "tie"
+    elif fn in {"bar_quantity", "bar_mark", "cut_length", "bbs_bar_diameter", "shape_code"}:
+        if "top" in loc_text:
+            position = "top"
+        elif "bottom" in loc_text or "bot " in loc_text:
+            position = "bottom"
+        elif "main" in loc_text:
+            position = "main"
+
+    if "left" in fn or "left support" in loc_text:
+        zone = "left_support"
+    elif "right" in fn or "right support" in loc_text:
+        zone = "right_support"
+    elif "mid" in fn or "mid span" in loc_text or "mid-span" in loc_text or "midspan" in loc_text:
+        zone = "mid_span"
+    elif "confinement" in fn or "confinement" in loc_text or "lap" in loc_text:
+        zone = "confinement"
+    elif "support" in loc_text:
+        zone = "support"
+    elif "ew" in loc_text or "each way" in loc_text:
+        zone = "each_way"
+    elif "x-dir" in loc_text or "along x" in loc_text:
+        zone = "x_dir"
+    elif "y-dir" in loc_text or "along y" in loc_text:
+        zone = "y_dir"
+
+    return position, zone
+
+
+def build_canonical_member_key(
+    member_id: Optional[str],
+    member_type: Optional[str],
+    level: Optional[str] = None,
+) -> str:
+    """Build stable composite member identity key: '{member_type}:{MEMBER_ID}[@{LEVEL}]'."""
+    clean_id = (member_id or "PROJECT").strip().upper()
+    norm_type = normalize_member_type(member_type)
+    eff_level = (level or extract_member_level(clean_id) or "").strip().upper()
+    base = f"{norm_type}:{clean_id}"
+    return f"{base}@{eff_level}" if eff_level else base
+
+
+def compute_evidence_hash(
+    *,
+    project_id: str,
+    document_id: Optional[str],
+    canonical_member_key: str,
+    field_name: str,
+    normalized_value: str,
+    source_reference: Optional[str],
+    extraction_version: str = "v1",
+) -> str:
+    """Deterministic SHA-256 identity hash for idempotent evidence deduplication."""
+    raw = "|".join(
+        [
+            project_id.strip(),
+            (document_id or "").strip(),
+            canonical_member_key.strip().upper(),
+            field_name.strip().lower(),
+            normalized_value.strip(),
+            (source_reference or "").strip(),
+            extraction_version.strip(),
+        ]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def find_related_member_candidates(
+    *,
+    expected_member_id: str,
+    expected_member_type: str,
+    missing_fields: list[str],
+    all_member_ids: set[str],
+    records_by_member: dict[str, list[Any]],
+    scope_fields: dict[str, dict[str, list[Any]]] | None = None,
+    document_texts: list[tuple[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Suggest candidate related members when missing fields may exist under grid/group aliases.
+
+    NEVER auto-copies values across members; surfaces explicit reasons why the candidate
+    was not automatically accepted unless an engineer-approved alias mapping exists.
+    """
+    if not missing_fields:
+        return []
+    clean_exp = expected_member_id.strip().upper()
+    exp_type = normalize_member_type(expected_member_type)
+    candidates: list[str] = []
+    candidate_sources: dict[str, str] = {}
+
+    # 1. Explicit grid prefix relationships (e.g. A1 -> C-A1-GF, C1 -> C-C1-GF)
+    if re.match(r"^[A-Z]\d+$", clean_exp):
+        for other in sorted(all_member_ids):
+            if other == clean_exp:
+                continue
+            if re.search(rf"[\-_]{re.escape(clean_exp)}(?:[\-_]|$)", other):
+                candidates.append(other)
+                candidate_sources[other] = "grid_member_naming"
+
+    # 2. Explicit SCOPE:REL:* records referencing clean_exp
+    if scope_fields:
+        for rel_scope, rel_map in scope_fields.items():
+            if not rel_scope.startswith("SCOPE:REL:"):
+                continue
+            rel_recs = [r for recs in rel_map.values() for r in recs]
+            if any((getattr(r, "field_value", "") or "").strip().upper() == clean_exp for r in rel_recs):
+                col_key = rel_scope.replace("SCOPE:REL:", "")
+                if col_key in all_member_ids and col_key not in candidates:
+                    candidates.append(col_key)
+                    candidate_sources[col_key] = rel_recs[0].source_reference or "member_relationships"
+
+    # 3. Document schedule Group/Grid references (e.g. column_schedule Group=C1 -> C-A1-GF)
+    if document_texts and re.match(r"^[A-Z]\d+$", clean_exp):
+        pat = re.compile(rf",\s*{re.escape(clean_exp)}\s*,", re.IGNORECASE)
+        for src_name, blob in document_texts:
+            if "schedule" not in src_name.lower():
+                continue
+            for line in blob.splitlines():
+                if pat.search(line):
+                    first_tok = line.split(",")[0].strip().upper()
+                    if first_tok in all_member_ids and first_tok != clean_exp and first_tok not in candidates:
+                        candidates.append(first_tok)
+                        candidate_sources[first_tok] = src_name
+                        if len(candidates) >= 6:
+                            break
+
+    explanations: list[dict[str, Any]] = []
+    for cand_id in candidates[:6]:
+        cand_recs = records_by_member.get(cand_id, [])
+        cand_fields = {getattr(r, "field_name", ""): r for r in cand_recs if getattr(r, "field_value", None)}
+        cand_types = {
+            normalize_member_type(getattr(r, "member_type", None))
+            for r in cand_recs
+            if not is_generic_or_null_type(getattr(r, "member_type", None))
+        }
+        cand_type = next(iter(cand_types)) if cand_types else "unknown"
+        compatible_type = exp_type == "unknown" or cand_type == "unknown" or cand_type == exp_type
+
+        for mf in missing_fields:
+            if mf not in cand_fields:
+                continue
+            rec = cand_fields[mf]
+            src = getattr(rec, "source_reference", None) or candidate_sources.get(cand_id, "project_schedule")
+            reason = (
+                f"Candidate member '{cand_id}' ({cand_type}) carries '{mf}={getattr(rec, 'field_value', '')}' "
+                + (
+                    f"but belongs to incompatible type '{cand_type}' vs '{exp_type}'."
+                    if not compatible_type
+                    else "but no engineer-approved alias mapping links these identities."
+                )
+            )
+            explanations.append(
+                {
+                    "missing_field": mf,
+                    "expected_member": clean_exp,
+                    "expected_member_type": exp_type,
+                    "candidate_member": cand_id,
+                    "candidate_member_type": cand_type,
+                    "candidate_value": f"{getattr(rec, 'field_value', '')} {getattr(rec, 'unit', '') or ''}".strip(),
+                    "candidate_source": src,
+                    "mapping_status": "incompatible_type" if not compatible_type else "unmapped_candidate",
+                    "can_approve_alias": compatible_type,
+                    "reason_not_accepted": reason,
+                }
+            )
+    return explanations
+
+
 def is_generic_or_null_type(raw: Optional[str]) -> bool:
     """Return True if raw member_type is null, empty, or generic placeholder."""
     if raw is None:
@@ -505,11 +785,11 @@ def is_generic_or_null_type(raw: Optional[str]) -> bool:
 
 
 def is_scope_identifier(member_id: Optional[str]) -> bool:
-    """Return True for project-wide, group-level, relationship, or span scope IDs."""
+    """Return True for project-wide, group-level, layer-category, relationship, or span scope IDs."""
     if member_id is None:
         return True
     clean = re.sub(r"\s+", "-", member_id.strip().upper())
-    if clean in {"", "DEFAULT", "PROJECT", "UNSPECIFIED"}:
+    if clean in _GENERIC_LAYER_SCOPE_TOKENS or not clean:
         return True
     if clean.startswith(("SCOPE:", "GROUP:", "RELATIONSHIP:")):
         return True
@@ -689,6 +969,7 @@ def classify_structural_member(
             "_classification", {}
         )
         reg_type = normalize_member_type(getattr(existing_member, "member_type", None))
+        reg_level = getattr(existing_member, "level", None) or extract_member_level(clean_id)
         if (
             reg_type != "unknown"
             and (
@@ -699,7 +980,9 @@ def classify_structural_member(
             refs = list(reg_meta.get("supporting_sources") or [])
             return MemberClassificationResult(
                 member_id=clean_id,
+                canonical_key=build_canonical_member_key(clean_id, reg_type, reg_level),
                 member_type=reg_type,
+                level=reg_level,
                 confidence=1.0,
                 is_ambiguous=False,
                 needs_human_review=False,
@@ -718,6 +1001,35 @@ def classify_structural_member(
                     )
                 ],
                 review_reason=None,
+            )
+
+        # Preserve explicit registry flag requiring classification review (e.g. A1-A4 grid vs member)
+        if getattr(existing_member, "approval_status", "") == "needs_classification_review":
+            cand_type: CanonicalMemberType = reg_type if reg_type != "unknown" else "unknown"
+            return MemberClassificationResult(
+                member_id=clean_id,
+                canonical_key=build_canonical_member_key(clean_id, cand_type, reg_level),
+                member_type=cand_type,
+                level=reg_level,
+                confidence=min(0.55, float(reg_meta.get("confidence") or 0.55)),
+                is_ambiguous=True,
+                needs_human_review=True,
+                member_found=True,
+                classification_source=reg_meta.get("classification_source", "registry_review_required"),
+                classification_status="ambiguous",
+                review_status="needs_review",
+                supporting_sources=list(reg_meta.get("supporting_sources") or []),
+                candidate_types=[cand_type] if cand_type != "unknown" else ["unknown"],
+                evidence=[
+                    ClassificationEvidence(
+                        signal_type="registry_flagged_ambiguous",
+                        inferred_type=cand_type,
+                        weight=0.55,
+                        detail=f"'{clean_id}' is flagged for classification review in member registry.",
+                    )
+                ],
+                review_reason=reg_meta.get("review_reason")
+                or f"Member '{clean_id}' is marked for classification review (confirm whether it is a grid reference or structural member).",
             )
 
     # Member does not exist in project records or StructuralMember registry -> DO NOT guess from ID!
@@ -951,9 +1263,12 @@ def classify_structural_member(
         | {str(getattr(r, "source_reference", "")) for r in records if getattr(r, "source_reference", None)}
     )
 
+    eff_level = extract_member_level(clean_id)
     return MemberClassificationResult(
         member_id=clean_id,
+        canonical_key=build_canonical_member_key(clean_id, top_type, eff_level),
         member_type=top_type,
+        level=eff_level,
         confidence=round(float(top_conf), 3),
         is_ambiguous=is_ambiguous,
         needs_human_review=needs_review,

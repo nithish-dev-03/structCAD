@@ -87,7 +87,7 @@ STRUCTURAL_HEADER_MAP: dict[str, tuple[str, Optional[str]]] = {
     "bottom_bar_diameter": ("bottom_bar_diameter", "mm"),
     "bar_dia": ("bottom_bar_diameter", "mm"),
     "bar_dia_mm": ("bottom_bar_diameter", "mm"),
-    "main_dia": ("bottom_bar_diameter", "mm"),
+    "main_dia": ("main_bar_diameter", "mm"),
     "dia": ("bottom_bar_diameter", "mm"),
     "diameter_mm": ("diameter", "mm"),
     "spacing": ("bottom_bar_spacing", "mm"),
@@ -100,7 +100,9 @@ STRUCTURAL_HEADER_MAP: dict[str, tuple[str, Optional[str]]] = {
     "top_spacing": ("top_bar_spacing", "mm"),
     "top_spacing_mm": ("top_bar_spacing", "mm"),
     "bars": ("bar_quantity", "nos"),
-    "main_bars_qty": ("bar_quantity", "nos"),
+    "main_bars_qty": ("main_bar_quantity", "nos"),
+    "longitudinal_bar_diameter": ("longitudinal_bar_diameter", "mm"),
+    "longitudinal_bar_quantity": ("longitudinal_bar_quantity", "nos"),
     "tie_dia": ("tie_diameter", "mm"),
     "tie_sp": ("tie_spacing", "mm"),
     "tie_sp_schedule": ("tie_spacing", "mm"),
@@ -329,6 +331,7 @@ def _resolve_structural_field(
     has_depth_col: bool,
     has_span_col: bool,
     has_thickness_col: bool,
+    header_name: str = "",
 ) -> Optional[str]:
     """Resolve column semantics strictly by member type to avoid cross-dimension pollution."""
     mtype = normalize_member_type(member_type)
@@ -345,16 +348,30 @@ def _resolve_structural_field(
     if raw_canonical == "width" and mtype == "bored_pile":
         return "diameter"
 
-    # Columns have width (b) x section depth (h -> 'length' in ColumnDetailIR) and story height ('column_height').
-    # They do NOT have a structural 'thickness'; registry CSVs that duplicate width into thickness_mm are skipped.
-    if mtype == "column":
+    # Columns/piers use canonical `depth`, `longitudinal_bar_diameter`, `longitudinal_bar_quantity`,
+    # `tie_diameter`, and `tie_spacing` (and `column_height` for story height).
+    # They do NOT have a structural `thickness`; registry CSVs duplicating width into thickness_mm are skipped.
+    if mtype in {"column", "pier"}:
         if raw_canonical == "thickness":
             return None
         if raw_canonical == "depth":
-            return "length"
+            return "depth"
         if raw_canonical == "length":
-            return "column_height" if has_depth_col else "length"
+            return "column_height" if has_depth_col else "depth"
+        if raw_canonical == "main_bar_diameter":
+            return "longitudinal_bar_diameter"
+        if raw_canonical == "main_bar_quantity":
+            return "longitudinal_bar_quantity"
+        if raw_canonical == "bottom_bar_diameter" and header_name in {"dia", "bar_dia", "bar_dia_mm"}:
+            return "longitudinal_bar_diameter"
+        if raw_canonical == "bar_quantity" and header_name in {"bars", "bars_qty", "qty"}:
+            return "longitudinal_bar_quantity"
         return raw_canonical
+
+    if raw_canonical == "main_bar_diameter":
+        return "bottom_bar_diameter"
+    if raw_canonical == "main_bar_quantity":
+        return "bar_quantity"
 
     # Beams have span ('length'), web width ('width'), and overall depth ('thickness').
     if mtype in {"beam", "longitudinal_girder", "cross_beam"}:
@@ -619,6 +636,7 @@ def _rows_to_candidates(
                     has_depth_col=has_depth_col,
                     has_span_col=has_span_col,
                     has_thickness_col=has_thickness_col,
+                    header_name=header,
                 )
                 if resolved is None:
                     continue

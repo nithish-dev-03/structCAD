@@ -100,9 +100,11 @@ async def test_spreadsheet_bbs_arch_staircase_and_relationships_from_test_datase
     assert set(f1_a1_widths) == {"1800"}
     assert "400" in f1_a1_bend_b
 
-    # 2. Column C-A2-GF keeps width=400, depth->length=500, and NO duplicated thickness=400
+    # 2. Column C-A2-GF keeps width=400, depth=500, longitudinal bars, and NO duplicated thickness=400
     assert {r["field_value"] for r in ca2_recs if r["field_name"] == "width"} == {"400"}
-    assert {r["field_value"] for r in ca2_recs if r["field_name"] == "length"} == {"500"}
+    assert {r["field_value"] for r in ca2_recs if r["field_name"] == "depth"} == {"500"}
+    assert {r["field_value"] for r in ca2_recs if r["field_name"] == "longitudinal_bar_diameter"} == {"20"}
+    assert {r["field_value"] for r in ca2_recs if r["field_name"] == "longitudinal_bar_quantity"} == {"8"}
     assert not any(r["field_name"] == "thickness" for r in ca2_recs)
 
     # 3. Architectural Door/Window D1 stays isolated as architectural_element (no structural width)
