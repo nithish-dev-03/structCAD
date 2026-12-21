@@ -2,11 +2,13 @@ import { apiRequest, downloadWithAuth } from "@/lib/apiClient";
 import type {
   BBSRow,
   BulkExtractionResponse,
+  ChunkRetryResponse,
   DashboardSummary,
   DocumentCategory,
   DocumentItem,
   DxfPreviewPayload,
   ExtractedRecord,
+  ExtractionChunkRead,
   ExtractionFilterParams,
   GeneratedDrawing,
   MemberEligibilityResponse,
@@ -211,6 +213,36 @@ export const workflowService = {
   cancelJob: (jobId: string) =>
     apiRequest<ProcessingJob>(`/jobs/${jobId}/cancel`, { method: "POST" }),
 
+  listExtractionChunks: (
+    projectId: string,
+    params?: { document_id?: string; status?: string; page?: number; page_size?: number }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.page_size) qs.set("page_size", String(params.page_size));
+    if (params?.document_id) qs.set("document_id", params.document_id);
+    if (params?.status) qs.set("status", params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest<PaginatedResponse<ExtractionChunkRead>>(
+      `/projects/${projectId}/extraction-chunks${suffix}`
+    );
+  },
+
+  retryDocumentFailedChunks: (
+    projectId: string,
+    documentId: string,
+    taskType = "beam_reinforcement_detail"
+  ) =>
+    apiRequest<ChunkRetryResponse>(
+      `/projects/${projectId}/documents/${documentId}/retry-failed-chunks?task_type=${encodeURIComponent(taskType)}`,
+      { method: "POST" }
+    ),
+
+  retryJobFailedChunks: (jobId: string) =>
+    apiRequest<ChunkRetryResponse>(`/jobs/${jobId}/retry-failed-chunks`, {
+      method: "POST",
+    }),
+
   validateProject: (projectId: string, task_type: string, selected_members?: string[]) =>
     apiRequest<ValidationSummary>(`/projects/${projectId}/validate`, {
       method: "POST",
@@ -268,6 +300,15 @@ export const workflowService = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  downloadCompleteAnalysisPdf: (
+    projectId: string,
+    taskType = "footing_reinforcement_detail"
+  ) =>
+    downloadWithAuth(
+      `/projects/${projectId}/analysis-report/pdf?task_type=${encodeURIComponent(taskType)}`,
+      `structcad_${taskType}_complete_analysis_report.pdf`
+    ),
 };
 
 export const cadService = {

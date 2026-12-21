@@ -1,7 +1,7 @@
 import React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { Cpu, Play, RefreshCw, RotateCcw, ShieldAlert, Trash2, XCircle } from "lucide-react";
+import { Cpu, FileDown, Play, RefreshCw, RotateCcw, ShieldAlert, Trash2, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import { workflowService } from "@/services/projectService";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -115,6 +115,33 @@ export function ProcessingWorkspacePage() {
     },
   });
 
+  const retryDocChunksMutation = useMutation({
+    mutationFn: ({ docId, activeTask }: { docId: string; activeTask: string }) =>
+      workflowService.retryDocumentFailedChunks(activeProjectId!, docId, activeTask),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["jobs", activeProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["extractions", activeProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["validation", activeProjectId] });
+      toast.success(res.message);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to retry document chunks");
+    },
+  });
+
+  const retryJobChunksMutation = useMutation({
+    mutationFn: (jobId: string) => workflowService.retryJobFailedChunks(jobId),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["jobs", activeProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["extractions", activeProjectId] });
+      queryClient.invalidateQueries({ queryKey: ["validation", activeProjectId] });
+      toast.success(res.message);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to retry incomplete chunks");
+    },
+  });
+
   const cancelMutation = useMutation({
     mutationFn: (jobId: string) => workflowService.cancelJob(jobId),
     onSuccess: () => {
@@ -123,6 +150,20 @@ export function ProcessingWorkspacePage() {
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Failed to cancel workflow run");
+    },
+  });
+
+  const exportPdfMutation = useMutation({
+    mutationFn: () =>
+      workflowService.downloadCompleteAnalysisPdf(
+        activeProjectId!,
+        activeJob?.task_type || taskType
+      ),
+    onSuccess: () => {
+      toast.success("Downloaded complete engineering analysis PDF");
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to export analysis PDF");
     },
   });
 
@@ -157,6 +198,17 @@ export function ProcessingWorkspacePage() {
               <option value="column_reinforcement_detail">Column Reinforcement Detail</option>
               <option value="all_members_validation">All Structural Members Validation</option>
             </Select>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => exportPdfMutation.mutate()}
+              disabled={exportPdfMutation.isPending}
+              title="Download complete PDF report even if conflicts or partial extractions remain"
+            >
+              <FileDown className="h-4 w-4" />
+              {exportPdfMutation.isPending ? "Generating PDF..." : "Export Analysis PDF"}
+            </Button>
             <Button
               type="button"
               variant="outline"
@@ -348,7 +400,17 @@ export function ProcessingWorkspacePage() {
             </CardContent>
           </Card>
 
-          <AiInsightsPanel job={activeJob} />
+          <AiInsightsPanel
+            job={activeJob}
+            onRetryDocumentChunks={(docId) =>
+              retryDocChunksMutation.mutate({ docId, activeTask: activeJob.task_type })
+            }
+            retryingDocumentId={
+              retryDocChunksMutation.isPending ? retryDocChunksMutation.variables?.docId ?? null : null
+            }
+            onRetryJobChunks={() => retryJobChunksMutation.mutate(activeJob.id)}
+            isRetryingJobChunks={retryJobChunksMutation.isPending}
+          />
 
           <Card>
             <CardHeader className="flex flex-row items-center justify-between">

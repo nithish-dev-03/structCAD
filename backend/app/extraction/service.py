@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import random
 import re
 from typing import Any, Protocol
 
@@ -15,7 +16,8 @@ from app.extraction.schemas import (
 )
 from app.integrations.google_genai.client import (
     AIConfigurationError,
-    classify_gemini_exception,
+    GeminiAPIError,
+    classify_gemini_exception_detailed,
     get_gemini_chat_model,
 )
 
@@ -89,8 +91,11 @@ def chunk_engineering_content(
     context_banner = " | ".join(header_hints) if header_hints else ""
 
     if len(raw) <= max_chars:
+        first_page_match = re.search(r"\[Page\s+(\d+)", raw[:200])
+        src_ref = f"{filename}#page={first_page_match.group(1)}" if first_page_match else filename
         return [
             {
+                "source_reference": src_ref,
                 "section_context": f"{filename} (complete document)"
                 + (f" | {context_banner}" if context_banner else ""),
                 "content": raw,
@@ -118,7 +123,9 @@ def chunk_engineering_content(
             return
         span_lbl = first_label if first_label == last_label else f"{first_label} .. {last_label}"
         ctx = f"{filename} | {span_lbl}" + (f" | {context_banner}" if context_banner else "")
-        chunks.append({"section_context": ctx, "content": "\n\n".join(current_parts)})
+        pm = re.search(r"\[Page\s+(\d+)", first_label)
+        src_ref = f"{filename}#page={pm.group(1)}" if pm else f"{filename}#chunk={len(chunks) + 1}"
+        chunks.append({"source_reference": src_ref, "section_context": ctx, "content": "\n\n".join(current_parts)})
         current_parts = []
         current_len = 0
         first_label = ""
@@ -153,7 +160,13 @@ def chunk_engineering_content(
 
             if sub_lines and sub_len + len(ln) + 1 > max_chars:
                 ctx = f"{filename} | {lbl} (part {part_idx})" + (f" | {context_banner}" if context_banner else "")
-                chunks.append({"section_context": ctx, "content": "\n".join(sub_lines)})
+                pm = re.search(r"\[Page\s+(\d+)", lbl)
+                src_ref = (
+                    f"{filename}#page={pm.group(1)}#part={part_idx}"
+                    if pm
+                    else f"{filename}#chunk={len(chunks) + 1}"
+                )
+                chunks.append({"source_reference": src_ref, "section_context": ctx, "content": "\n".join(sub_lines)})
                 part_idx += 1
                 sub_lines = list(table_header_lines) if (table_header_lines and ln.startswith("| ")) else []
                 sub_len = sum(len(x) + 1 for x in sub_lines)
@@ -163,7 +176,13 @@ def chunk_engineering_content(
 
         if sub_lines:
             ctx = f"{filename} | {lbl} (part {part_idx})" + (f" | {context_banner}" if context_banner else "")
-            chunks.append({"section_context": ctx, "content": "\n".join(sub_lines)})
+            pm = re.search(r"\[Page\s+(\d+)", lbl)
+            src_ref = (
+                f"{filename}#page={pm.group(1)}#part={part_idx}"
+                if pm
+                else f"{filename}#chunk={len(chunks) + 1}"
+            )
+            chunks.append({"source_reference": src_ref, "section_context": ctx, "content": "\n".join(sub_lines)})
 
     _flush()
     return chunks
@@ -177,7 +196,7 @@ class StructuralExtractor(Protocol):
 
 
 class GeminiLangChainExtractor:
-    """Primary Gemini semantic extractor with page/table chunking, bounded retries, and deterministic reconciliation."""
+    """Primary Gemini semantic extractor with page/table chunking, jittered retries, and reconciliation."""
 
     async def _invoke_chunk_with_retry(
         self,
@@ -188,9 +207,10 @@ class GeminiLangChainExtractor:
         section_context: str,
         chunk_content: str,
         max_retries: int,
-    ) -> GeminiLLMExtractionPayload:
+    ) -> tuple[GeminiLLMExtractionPayload, int]:
         attempt = 0
         while True:
+            attempt += 1
             try:
                 raw_result = await chain.ainvoke(
                     {
@@ -203,7 +223,7 @@ class GeminiLangChainExtractor:
                 if raw_result is None:
                     raise ValueError("Empty structured response returned by Gemini.")
                 if isinstance(raw_result, StructuredEngineeringExtraction):
-                    return GeminiLLMExtractionPayload(
+                    payload = GeminiLLMExtractionPayload(
                         detected_document_type=raw_result.detected_document_type,
                         drawing_number=raw_result.drawing_number,
                         revision=raw_result.revision,
@@ -212,27 +232,60 @@ class GeminiLangChainExtractor:
                         missing_fields=list(raw_result.missing_fields),
                         items=list(raw_result.items),
                     )
+                    return payload, attempt
                 if isinstance(raw_result, GeminiLLMExtractionPayload):
-                    return raw_result
-                return GeminiLLMExtractionPayload.model_validate(raw_result)
+                    return raw_result, attempt
+                return GeminiLLMExtractionPayload.model_validate(raw_result), attempt
             except Exception as exc:
-                err_cat, is_retryable, safe_msg = classify_gemini_exception(exc)
-                if is_retryable and attempt < max_retries:
-                    delay = 0.75 * (2**attempt)
+                info = classify_gemini_exception_detailed(exc)
+                # Never loop on quota exhaustion or long retry-after delays inside a single request
+                provider_wait = info.retry_after_seconds
+                too_long_to_sleep = provider_wait is not None and provider_wait > 15.0
+                if info.is_retryable and not info.is_quota_exhausted and not too_long_to_sleep and (attempt - 1) < max_retries:
+                    base_delay = provider_wait if provider_wait is not None else (0.75 * (2 ** (attempt - 1)))
+                    jitter = random.uniform(0.05, 0.45)
+                    delay = min(15.0, base_delay + jitter)
                     logger.warning(
                         "Retryable Gemini error (%s) on '%s' (%s), retry %d/%d in %.2fs: %s",
-                        err_cat,
+                        info.error_category,
                         filename,
                         section_context,
-                        attempt + 1,
+                        attempt,
                         max_retries,
                         delay,
-                        safe_msg,
+                        info.diagnostic_message,
                     )
                     await asyncio.sleep(delay)
-                    attempt += 1
                     continue
-                raise
+                raise GeminiAPIError(
+                    info.diagnostic_message,
+                    error_category=info.error_category,
+                    is_retryable=info.is_retryable,
+                    is_quota_exhausted=info.is_quota_exhausted,
+                    retry_after_seconds=info.retry_after_seconds,
+                ) from exc
+
+    async def extract_chunk(
+        self,
+        *,
+        filename: str,
+        task_type: str,
+        section_context: str,
+        chunk_content: str,
+    ) -> tuple[GeminiLLMExtractionPayload, int]:
+        cfg = get_settings()
+        llm = get_gemini_chat_model(cfg)
+        structured_llm = llm.with_structured_output(GeminiLLMExtractionPayload)
+        chain = EXTRACTION_PROMPT | structured_llm
+        max_retries = max(0, int(getattr(cfg, "GEMINI_MAX_RETRIES", 2)))
+        return await self._invoke_chunk_with_retry(
+            chain,
+            filename=filename,
+            task_type=task_type,
+            section_context=section_context,
+            chunk_content=chunk_content,
+            max_retries=max_retries,
+        )
 
     async def extract(
         self, *, filename: str, content: str, task_type: str
@@ -248,26 +301,26 @@ class GeminiLangChainExtractor:
             structured_llm = llm.with_structured_output(GeminiLLMExtractionPayload)
             chain = EXTRACTION_PROMPT | structured_llm
         except AIConfigurationError as exc:
-            err_cat, _, safe_msg = classify_gemini_exception(exc)
-            logger.info("Gemini unavailable for '%s': %s", filename, safe_msg)
+            info = classify_gemini_exception_detailed(exc)
+            logger.info("Gemini unavailable for '%s': %s", filename, info.diagnostic_message)
             return det_result.model_copy(
                 update={
                     "ai_status": "unavailable",
                     "fallback_used": True,
-                    "failure_reason": safe_msg,
-                    "error_category": err_cat,
+                    "failure_reason": info.diagnostic_message,
+                    "error_category": info.error_category,
                     "deterministic_extracted_count": len(det_items),
                 }
             )
         except Exception as exc:
-            err_cat, _, safe_msg = classify_gemini_exception(exc)
-            logger.warning("Failed initializing Gemini extractor for '%s': %s", filename, safe_msg)
+            info = classify_gemini_exception_detailed(exc)
+            logger.warning("Failed initializing Gemini extractor for '%s': %s", filename, info.diagnostic_message)
             return det_result.model_copy(
                 update={
                     "ai_status": "failed",
                     "fallback_used": True,
-                    "failure_reason": safe_msg,
-                    "error_category": err_cat,
+                    "failure_reason": info.diagnostic_message,
+                    "error_category": info.error_category,
                     "deterministic_extracted_count": len(det_items),
                 }
             )
@@ -289,11 +342,15 @@ class GeminiLangChainExtractor:
 
         sem = asyncio.Semaphore(max(1, int(getattr(cfg, "GEMINI_MAX_CONCURRENCY", 3))))
         max_retries = max(0, int(getattr(cfg, "GEMINI_MAX_RETRIES", 2)))
+        quota_halted = False
 
-        async def _run_one(ch: dict[str, str]) -> tuple[GeminiLLMExtractionPayload | None, tuple[str, str] | None]:
+        async def _run_one(ch: dict[str, str]) -> tuple[GeminiLLMExtractionPayload | None, tuple[str, str, bool] | None]:
+            nonlocal quota_halted
             async with sem:
+                if quota_halted:
+                    return None, ("quota_exceeded", "Skipped remaining chunks after Gemini quota exhaustion.", True)
                 try:
-                    res = await self._invoke_chunk_with_retry(
+                    res, _ = await self._invoke_chunk_with_retry(
                         chain,
                         filename=filename,
                         task_type=task_type,
@@ -303,12 +360,14 @@ class GeminiLangChainExtractor:
                     )
                     return res, None
                 except Exception as exc:
-                    err_cat, _, safe_msg = classify_gemini_exception(exc)
-                    return None, (err_cat, safe_msg)
+                    info = classify_gemini_exception_detailed(exc)
+                    if info.is_quota_exhausted:
+                        quota_halted = True
+                    return None, (info.error_category, info.diagnostic_message, info.is_retryable or info.is_quota_exhausted)
 
         chunk_outcomes = await asyncio.gather(*[_run_one(c) for c in chunks])
         chunk_results: list[GeminiLLMExtractionPayload] = []
-        chunk_errors: list[tuple[str, str]] = []
+        chunk_errors: list[tuple[str, str, bool]] = []
         for res, err in chunk_outcomes:
             if res is not None:
                 chunk_results.append(res)
@@ -316,11 +375,18 @@ class GeminiLangChainExtractor:
                 chunk_errors.append(err)
 
         if not chunk_results:
-            err_cat, safe_msg = chunk_errors[0] if chunk_errors else ("unknown_error", "Gemini extraction returned no results.")
+            err_cat, safe_msg, is_retryable = (
+                chunk_errors[0] if chunk_errors else ("unknown_error", "Gemini extraction returned no results.", False)
+            )
             logger.warning("Gemini structured extraction failed for '%s' (%s): %s", filename, err_cat, safe_msg)
+            ai_st = (
+                "unavailable"
+                if err_cat == "not_configured"
+                else ("retry_pending" if is_retryable else "failed")
+            )
             return det_result.model_copy(
                 update={
-                    "ai_status": "unavailable" if err_cat == "not_configured" else "failed",
+                    "ai_status": ai_st,
                     "fallback_used": True,
                     "failure_reason": safe_msg,
                     "error_category": err_cat,
@@ -395,7 +461,7 @@ class GeminiLangChainExtractor:
             missing_fields=missing_fields,
             items=reconciled.items,
             extraction_method=top_method,
-            ai_status="succeeded",
+            ai_status="partial" if chunk_errors else "succeeded",
             deterministic_status="succeeded" if det_items else "empty",
             fallback_used=bool(chunk_errors),
             failure_reason=partial_warning,
@@ -552,6 +618,13 @@ class DeterministicTextFallbackExtractor:
         return items
 
     async def extract(
+        self, *, filename: str, content: str, task_type: str
+    ) -> StructuredEngineeringExtraction:
+        return await asyncio.to_thread(
+            self._extract_sync, filename=filename, content=content, task_type=task_type
+        )
+
+    def _extract_sync(
         self, *, filename: str, content: str, task_type: str
     ) -> StructuredEngineeringExtraction:
         items: list[ExtractedFieldItem] = self._extract_markdown_table_items(content, filename)

@@ -1,7 +1,9 @@
+import asyncio
 from datetime import datetime, timezone
+from urllib.parse import unquote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from sqlalchemy import delete, select
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -10,24 +12,28 @@ from app.api.deps import (
     get_extractor_dep,
     get_vector_store_dep,
 )
+from app.db.pagination import paginate_scalars
 from app.db.session import get_db, get_session_factory
 from app.document_processors.classifier import DocumentClassifier
 from app.embeddings.vector_store import ProjectVectorStore
 from app.engineering.member_taxonomy import (
     MEMBER_TYPE_LABELS,
+    build_document_context_index,
     classify_structural_member,
     detect_group_label_ids,
     is_scope_identifier,
     normalize_member_type,
 )
 from app.extraction.service import StructuralExtractor
-from app.models.engineering import ExtractedRecord, StructuralMember
+from app.models.engineering import ExtractedRecord, ExtractionChunk, StructuralMember
 from app.models.project import Document
 from app.models.user import User
 from app.models.workflow import ProcessingJob, WorkflowCheckpoint
 from app.repositories.project_repo import ProjectRepository
 from app.schemas.engineering import (
+    ChunkRetryResponse,
     ConflictResolveRequest,
+    ExtractionChunkRead,
     MemberClassificationConfirmRequest,
     MemberRegistryEntryRead,
     MissingInformationRead,
@@ -38,7 +44,9 @@ from app.schemas.engineering import (
     ValidationResultRead,
     ValidationSummary,
 )
+from app.schemas.pagination import PaginatedResponse
 from app.services.audit_service import record_audit_log
+from app.services.report_service import generate_complete_analysis_pdf
 from app.validation.rules import run_deterministic_validation
 from app.workflows.graph import StructuralWorkflowRunner, apply_conflict_resolution
 
@@ -251,6 +259,283 @@ async def resume_job(
     return ProcessingJobRead.model_validate(resumed)
 
 
+@router.get(
+    "/projects/{project_id}/extraction-chunks",
+    response_model=PaginatedResponse[ExtractionChunkRead],
+)
+async def list_project_extraction_chunks(
+    project_id: str,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=500),
+    document_id: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List persistent extraction chunk records with status and error diagnostics."""
+    await ProjectRepository.get_owned(db, project_id, current_user.id)
+    clauses = [
+        ExtractionChunk.project_id == project_id,
+        ExtractionChunk.owner_id == current_user.id,
+    ]
+    if document_id:
+        clauses.append(ExtractionChunk.document_id == document_id)
+    if status and status.lower() != "all":
+        clauses.append(ExtractionChunk.status == status)
+
+    stmt = (
+        select(ExtractionChunk)
+        .where(*clauses)
+        .order_by(ExtractionChunk.document_id.asc(), ExtractionChunk.chunk_index.asc())
+    )
+    rows, pagination = await paginate_scalars(db, stmt=stmt, page=page, page_size=page_size)
+    return PaginatedResponse(
+        items=[ExtractionChunkRead.model_validate(r) for r in rows],
+        pagination=pagination,
+    )
+
+
+@router.post(
+    "/projects/{project_id}/documents/{document_id}/retry-failed-chunks",
+    response_model=ChunkRetryResponse,
+)
+async def retry_document_failed_chunks(
+    project_id: str,
+    document_id: str,
+    task_type: str = Query(default="beam_reinforcement_detail"),
+    current_user: User = Depends(get_current_user),
+    extractor: StructuralExtractor = Depends(get_extractor_dep),
+    vector_store: ProjectVectorStore = Depends(get_vector_store_dep),
+    document_classifier: DocumentClassifier = Depends(get_document_classifier_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """Retry only failed/pending/quota-blocked extraction chunks for a document, reusing succeeded chunks."""
+    await ProjectRepository.get_owned(db, project_id, current_user.id)
+    doc = await ProjectRepository.get_owned_document(db, document_id, current_user.id)
+    if doc.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Document not found in project.")
+
+    before_pending = (
+        await db.scalars(
+            select(ExtractionChunk).where(
+                ExtractionChunk.project_id == project_id,
+                ExtractionChunk.owner_id == current_user.id,
+                ExtractionChunk.document_id == document_id,
+                ExtractionChunk.status.in_(["failed", "retry_pending", "blocked_by_quota", "pending"]),
+            )
+        )
+    ).all()
+    retried_count = len(before_pending)
+
+    runner = StructuralWorkflowRunner(
+        db,
+        extractor=extractor,
+        vector_store=vector_store,
+        document_classifier=document_classifier,
+    )
+    new_records, insight = await runner.extract_and_persist_document(
+        doc=doc,
+        project_id=project_id,
+        owner_id=current_user.id,
+        task_type=task_type,
+        retry_failed_only=True,
+    )
+
+    # Refresh latest job insight & validation status if a job exists for this project
+    latest_job = await db.scalar(
+        select(ProcessingJob)
+        .where(
+            ProcessingJob.project_id == project_id,
+            ProcessingJob.owner_id == current_user.id,
+        )
+        .order_by(ProcessingJob.created_at.desc())
+    )
+    if latest_job and isinstance(latest_job.result_summary, dict):
+        rs = dict(latest_job.result_summary)
+        insights = list(rs.get("ai_insights") or [])
+        replaced = False
+        for i, old_ins in enumerate(insights):
+            if old_ins.get("document_id") == doc.id or old_ins.get("filename") == doc.filename:
+                insights[i] = insight
+                replaced = True
+                break
+        if not replaced and insight:
+            insights.append(insight)
+        rs["ai_insights"] = insights
+        rs["partial_docs_count"] = sum(
+            1 for x in insights if x.get("ai_status") in {"partial", "retry_pending"}
+        )
+        rs["incomplete_chunks_count"] = sum(
+            int(x.get("failed_chunks", 0))
+            + int(x.get("retry_pending_chunks", 0))
+            + int(x.get("blocked_by_quota_chunks", 0))
+            for x in insights
+        )
+        latest_job.result_summary = rs
+
+    await record_audit_log(
+        db,
+        user_id=current_user.id,
+        project_id=project_id,
+        action="DOCUMENT_CHUNKS_RETRIED",
+        resource_type="document",
+        resource_id=doc.id,
+        details=(
+            f"Retried {retried_count} incomplete chunk(s) on {doc.filename}; "
+            f"ai_status={insight.get('ai_status')}, new_records={new_records}"
+        ),
+    )
+    await db.commit()
+
+    return ChunkRetryResponse(
+        project_id=project_id,
+        document_id=doc.id,
+        retried_chunks=retried_count,
+        succeeded_chunks=int(insight.get("successful_chunks", 0)),
+        failed_chunks=int(insight.get("failed_chunks", 0)),
+        retry_pending_chunks=int(insight.get("retry_pending_chunks", 0)),
+        blocked_by_quota_chunks=int(insight.get("blocked_by_quota_chunks", 0)),
+        new_records_created=new_records,
+        ai_status=str(insight.get("ai_status", "succeeded")),
+        message=(
+            f"Processed {doc.filename}: {insight.get('successful_chunks', 0)}/{insight.get('total_chunks', 0)} "
+            f"chunks succeeded ({new_records} new record(s))."
+        ),
+    )
+
+
+@router.post("/jobs/{job_id}/retry-failed-chunks", response_model=ChunkRetryResponse)
+async def retry_job_failed_chunks(
+    job_id: str,
+    current_user: User = Depends(get_current_user),
+    extractor: StructuralExtractor = Depends(get_extractor_dep),
+    vector_store: ProjectVectorStore = Depends(get_vector_store_dep),
+    document_classifier: DocumentClassifier = Depends(get_document_classifier_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """Retry only failed/pending/quota-blocked extraction chunks across documents in a job."""
+    job = await db.scalar(
+        select(ProcessingJob).where(
+            ProcessingJob.id == job_id,
+            ProcessingJob.owner_id == current_user.id,
+        )
+    )
+    if not job:
+        raise HTTPException(status_code=404, detail="Processing job not found.")
+
+    docs = (
+        await db.scalars(
+            select(Document).where(
+                Document.project_id == job.project_id,
+                Document.owner_id == current_user.id,
+            )
+        )
+    ).all()
+
+    runner = StructuralWorkflowRunner(
+        db,
+        extractor=extractor,
+        vector_store=vector_store,
+        document_classifier=document_classifier,
+    )
+
+    total_retried = 0
+    total_succeeded = 0
+    total_failed = 0
+    total_retry_pending = 0
+    total_blocked = 0
+    total_new_records = 0
+    updated_insights: list[dict] = []
+
+    for doc in docs:
+        doc_pending = (
+            await db.scalars(
+                select(ExtractionChunk).where(
+                    ExtractionChunk.project_id == job.project_id,
+                    ExtractionChunk.owner_id == current_user.id,
+                    ExtractionChunk.document_id == doc.id,
+                    ExtractionChunk.status.in_(["failed", "retry_pending", "blocked_by_quota", "pending"]),
+                )
+            )
+        ).all()
+        total_retried += len(doc_pending)
+        new_cnt, ins = await runner.extract_and_persist_document(
+            doc=doc,
+            project_id=job.project_id,
+            owner_id=current_user.id,
+            task_type=job.task_type,
+            retry_failed_only=True,
+        )
+        total_new_records += new_cnt
+        total_succeeded += int(ins.get("successful_chunks", 0))
+        total_failed += int(ins.get("failed_chunks", 0))
+        total_retry_pending += int(ins.get("retry_pending_chunks", 0))
+        total_blocked += int(ins.get("blocked_by_quota_chunks", 0))
+        if ins:
+            updated_insights.append(ins)
+
+    val_summary = await run_deterministic_validation(
+        db,
+        project_id=job.project_id,
+        owner_id=current_user.id,
+        task_type=job.task_type,
+    )
+    partial_docs = sum(1 for x in updated_insights if x.get("ai_status") in {"partial", "retry_pending"})
+    incomplete_chunks = total_failed + total_retry_pending + total_blocked
+    prev_summary = dict(job.result_summary or {})
+    job.result_summary = {
+        **prev_summary,
+        "validation_status": val_summary["overall_status"],
+        "missing_count": len(val_summary["missing_items"]),
+        "conflict_count": val_summary["conflict_count"],
+        "unverified_count": val_summary["unverified_count"],
+        "partial_docs_count": partial_docs,
+        "incomplete_chunks_count": incomplete_chunks,
+        "ai_insights": updated_insights,
+    }
+    logs = list(job.logs or [])
+    logs.append(
+        {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "stage": "retry_failed_chunks",
+            "level": "info",
+            "message": f"Retried {total_retried} incomplete chunk(s); {total_new_records} new record(s), remaining incomplete={incomplete_chunks}.",
+        }
+    )
+    job.logs = logs
+
+    await record_audit_log(
+        db,
+        user_id=current_user.id,
+        project_id=job.project_id,
+        action="JOB_CHUNKS_RETRIED",
+        resource_type="processing_job",
+        resource_id=job.id,
+        details=f"Retried {total_retried} chunk(s), created {total_new_records} new records",
+    )
+    await db.commit()
+
+    overall_ai_status = (
+        "partial"
+        if total_succeeded > 0 and incomplete_chunks > 0
+        else ("retry_pending" if total_retry_pending + total_blocked > 0 else ("failed" if total_failed > 0 else "succeeded"))
+    )
+    return ChunkRetryResponse(
+        project_id=job.project_id,
+        retried_chunks=total_retried,
+        succeeded_chunks=total_succeeded,
+        failed_chunks=total_failed,
+        retry_pending_chunks=total_retry_pending,
+        blocked_by_quota_chunks=total_blocked,
+        new_records_created=total_new_records,
+        ai_status=overall_ai_status,
+        message=(
+            f"Retried {total_retried} incomplete chunk(s): {total_succeeded} succeeded, "
+            f"{incomplete_chunks} still incomplete ({total_new_records} new record(s))."
+        ),
+    )
+
+
 @router.post("/projects/{project_id}/conflicts/resolve")
 async def resolve_project_conflict(
     project_id: str,
@@ -443,33 +728,37 @@ async def list_project_member_registry(
             if not is_scope_identifier(c) and c not in group_label_ids
         }
     )
-    out: list[MemberRegistryEntryRead] = []
-    for code in all_codes:
-        cls = classify_structural_member(
-            member_id=code,
-            records=recs_by_code.get(code, []),
-            document_texts=doc_texts,
-            existing_member=members_by_code.get(code),
-        )
-        out.append(
-            MemberRegistryEntryRead(
-                member_id=cls.member_id,
-                member_type=cls.member_type,
-                member_type_label=MEMBER_TYPE_LABELS.get(cls.member_type, cls.member_type),
-                classification_source=cls.classification_source,
-                classification_confidence=cls.confidence,
-                classification_status=cls.classification_status,
-                supporting_sources=cls.supporting_sources,
-                review_status=cls.review_status,
-                needs_human_review=cls.needs_human_review,
-                review_reason=cls.review_reason,
+    def _classify_all() -> list[MemberRegistryEntryRead]:
+        ctx_idx = build_document_context_index(doc_texts)
+        results: list[MemberRegistryEntryRead] = []
+        for code in all_codes:
+            cls = classify_structural_member(
+                member_id=code,
+                records=recs_by_code.get(code, []),
+                context_index=ctx_idx,
+                existing_member=members_by_code.get(code),
             )
-        )
-    return out
+            results.append(
+                MemberRegistryEntryRead(
+                    member_id=cls.member_id,
+                    member_type=cls.member_type,
+                    member_type_label=MEMBER_TYPE_LABELS.get(cls.member_type, cls.member_type),
+                    classification_source=cls.classification_source,
+                    classification_confidence=cls.confidence,
+                    classification_status=cls.classification_status,
+                    supporting_sources=cls.supporting_sources,
+                    review_status=cls.review_status,
+                    needs_human_review=cls.needs_human_review,
+                    review_reason=cls.review_reason,
+                )
+            )
+        return results
+
+    return await asyncio.to_thread(_classify_all)
 
 
 @router.post(
-    "/projects/{project_id}/members/{member_id}/confirm-classification",
+    "/projects/{project_id}/members/{member_id:path}/confirm-classification",
     response_model=MemberRegistryEntryRead,
 )
 async def confirm_member_classification(
@@ -481,7 +770,7 @@ async def confirm_member_classification(
 ):
     """Engineer confirmation/assignment of a member's authoritative canonical classification."""
     await ProjectRepository.get_owned(db, project_id, current_user.id)
-    clean_id = member_id.strip().upper()
+    clean_id = unquote(member_id).strip().upper()
     canonical = normalize_member_type(payload.member_type)
     if canonical == "unknown":
         raise HTTPException(
@@ -493,7 +782,7 @@ async def confirm_member_classification(
         select(StructuralMember).where(
             StructuralMember.project_id == project_id,
             StructuralMember.owner_id == current_user.id,
-            StructuralMember.member_code == clean_id,
+            func.upper(func.trim(StructuralMember.member_code)) == clean_id,
         )
     )
     recs = (
@@ -501,7 +790,7 @@ async def confirm_member_classification(
             select(ExtractedRecord).where(
                 ExtractedRecord.project_id == project_id,
                 ExtractedRecord.owner_id == current_user.id,
-                ExtractedRecord.member_id == clean_id,
+                func.upper(func.trim(ExtractedRecord.member_id)) == clean_id,
             )
         )
     ).all()
@@ -564,4 +853,39 @@ async def confirm_member_classification(
         review_status="approved",
         needs_human_review=False,
         review_reason=payload.notes,
+    )
+
+
+@router.get("/projects/{project_id}/analysis-report/pdf")
+async def download_complete_analysis_pdf(
+    project_id: str,
+    task_type: str = Query(default="footing_reinforcement_detail"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Export a complete multi-page PDF analysis report even when conflicts or missing inputs exist."""
+    project = await ProjectRepository.get_owned(db, project_id, current_user.id)
+    pdf_bytes, filename = await generate_complete_analysis_pdf(
+        db,
+        project=project,
+        owner=current_user,
+        task_type=task_type,
+    )
+    await record_audit_log(
+        db,
+        user_id=current_user.id,
+        project_id=project_id,
+        action="ANALYSIS_REPORT_PDF_EXPORTED",
+        resource_type="project",
+        resource_id=project_id,
+        details=f"Exported complete analysis PDF for task={task_type} ({len(pdf_bytes)} bytes)",
+    )
+    await db.commit()
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
     )

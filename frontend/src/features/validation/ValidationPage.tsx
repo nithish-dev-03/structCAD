@@ -1,6 +1,6 @@
 import React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ShieldCheck, AlertOctagon, CheckCircle2, PlusCircle, Info, AlertTriangle } from "lucide-react";
+import { ShieldCheck, AlertOctagon, CheckCircle2, PlusCircle, Info, AlertTriangle, FileDown } from "lucide-react";
 import { toast } from "sonner";
 import { documentService, workflowService } from "@/services/projectService";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -134,6 +134,16 @@ export function ValidationPage() {
     },
   });
 
+  const exportPdfMutation = useMutation({
+    mutationFn: () => workflowService.downloadCompleteAnalysisPdf(activeProjectId!, taskType),
+    onSuccess: () => {
+      toast.success("Downloaded complete engineering analysis PDF");
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to export analysis PDF");
+    },
+  });
+
   if (!activeProjectId) {
     return (
       <EmptyState
@@ -166,6 +176,16 @@ export function ValidationPage() {
                 </option>
               ))}
             </Select>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => exportPdfMutation.mutate()}
+              disabled={exportPdfMutation.isPending}
+              title="Download complete PDF report including all records, conflicts, missing items, and member diagnostics"
+            >
+              <FileDown className="h-4 w-4" />
+              {exportPdfMutation.isPending ? "Generating PDF..." : "Export Analysis PDF"}
+            </Button>
             <Button
               size="sm"
               onClick={() => runValidationMutation.mutate()}

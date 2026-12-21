@@ -1,6 +1,8 @@
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
+from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -32,7 +34,7 @@ from app.validation.rules import check_member_cad_eligibility
 router = APIRouter(tags=["CAD Generation, BBS & Review"])
 
 
-@router.get("/projects/{project_id}/members/{member_id}/eligibility", response_model=MemberEligibilityResponse)
+@router.get("/projects/{project_id}/members/{member_id:path}/eligibility", response_model=MemberEligibilityResponse)
 async def get_member_cad_eligibility(
     project_id: str,
     member_id: str,
@@ -42,11 +44,12 @@ async def get_member_cad_eligibility(
 ):
     """Evaluate strict backend CAD generation eligibility for a member and drawing type."""
     await ProjectRepository.get_owned(db, project_id, current_user.id)
+    clean_member_id = unquote(member_id).strip()
     res = await check_member_cad_eligibility(
         db,
         project_id=project_id,
         owner_id=current_user.id,
-        member_id=member_id,
+        member_id=clean_member_id,
         drawing_type=drawing_type,
     )
     return MemberEligibilityResponse(
@@ -172,7 +175,7 @@ async def preview_generated_dxf(
     file_path = safe_resolve_path(settings.generated_path, Path(drawing.storage_key).name)
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Generated DXF file missing from storage.")
-    return extract_dxf_preview_payload(file_path)
+    return await asyncio.to_thread(extract_dxf_preview_payload, file_path)
 
 
 @router.get("/projects/{project_id}/bbs", response_model=PaginatedResponse[BBSRowRead])

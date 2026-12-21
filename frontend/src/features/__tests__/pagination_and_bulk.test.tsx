@@ -401,10 +401,15 @@ describe("Server-Side Pagination & Cross-Page Bulk Selection", () => {
                   document_id: "d-1",
                   filename: "AIBC-J241-SD-STR-E18-552-555_Schedule.pdf",
                   category: "bar_bending_schedule",
+                  relevance_to_task: "primary",
                   extraction_method: "merged_extraction",
-                  status_label: "Combined extraction",
-                  ai_status: "succeeded",
+                  status_label: "Partial",
+                  ai_status: "partial",
                   deterministic_status: "succeeded",
+                  total_chunks: 3,
+                  successful_chunks: 1,
+                  failed_chunks: 1,
+                  blocked_by_quota_chunks: 1,
                   pages_processed: 12,
                   tables_detected: 12,
                   tables_processed: 12,
@@ -414,6 +419,7 @@ describe("Server-Side Pagination & Cross-Page Bulk Selection", () => {
                   reconciled_count: 16,
                   conflicting_count: 2,
                   missing_fields_count: 1,
+                  failure_reason: "Quota exhausted on chunk 2",
                   summary: "Extracted BS 8666 BBS schedule tables.",
                   annotations: ["BS 8666 - 2005"],
                   missing_fields: ["beam_span"],
@@ -451,9 +457,20 @@ describe("Server-Side Pagination & Cross-Page Bulk Selection", () => {
 
     renderPage(<ProcessingWorkspacePage />);
     expect(await screen.findByText("AIBC-J241-SD-STR-E18-552-555_Schedule.pdf")).toBeInTheDocument();
-    expect(screen.getByText(/Combined extraction/i)).toBeInTheDocument();
-    expect(screen.getByText(/12 pg • 12\/12 tbl/i)).toBeInTheDocument();
+    expect(screen.getByText(/Primary for task/i)).toBeInTheDocument();
+    expect(screen.getByText(/1\/3 ok • 2 inc/i)).toBeInTheDocument();
+    expect(screen.getByText(/12p • 12\/12t/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /retry failed chunks/i })).toBeInTheDocument();
     expect(screen.getByText(/Gemini API quota exceeded: billing limit reached/i)).toBeInTheDocument();
     expect(screen.getByText(/OCR required for scanned page 1/i)).toBeInTheDocument();
+
+    const dlSpy = vi.spyOn(apiClient, "downloadWithAuth").mockResolvedValue(undefined);
+    await userEvent.click(screen.getByRole("button", { name: /export analysis pdf/i }));
+    await waitFor(() => {
+      expect(dlSpy).toHaveBeenCalledWith(
+        expect.stringContaining("/projects/proj-1/analysis-report/pdf?task_type=beam_reinforcement_detail"),
+        expect.stringContaining("complete_analysis_report.pdf")
+      );
+    });
   });
 });

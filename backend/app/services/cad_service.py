@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 
 from fastapi import HTTPException, status
@@ -560,7 +561,7 @@ class CadOrchestrationService:
 
         engine = CadGenerationEngine()
         try:
-            report, bbs_items = engine.generate(ir, output_path)
+            report, bbs_items = await asyncio.to_thread(engine.generate, ir, output_path)
         except ValueError as exc:
             output_path.unlink(missing_ok=True)
             raise HTTPException(

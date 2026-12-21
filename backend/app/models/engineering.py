@@ -1,6 +1,7 @@
+from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import JSON, Boolean, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, TimestampMixin, new_uuid
@@ -41,6 +42,41 @@ class ExtractedRecord(Base, TimestampMixin):
     )
     is_inferred: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    normalized_value: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    normalized_unit: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    drawing_number: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    revision: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+
+
+class ExtractionChunk(Base, TimestampMixin):
+    __tablename__ = "extraction_chunks"
+    __table_args__ = (
+        Index("ix_ext_chunks_doc_hash_ver", "document_id", "content_hash", "extraction_version"),
+        Index("ix_ext_chunks_proj_owner_status", "project_id", "owner_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    owner_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_reference: Mapped[str] = mapped_column(String(255), nullable=False)
+    section_context: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    extraction_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    extraction_method: Mapped[str] = mapped_column(String(64), default="pending", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error_category: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    last_error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    extracted_payload: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
 
 class StructuralMember(Base, TimestampMixin):

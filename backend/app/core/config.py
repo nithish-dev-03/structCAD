@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     GEMINI_MAX_RETRIES: int = 2
     GEMINI_MAX_CONCURRENCY: int = 3
     EXTRACTION_CHUNK_CHAR_LIMIT: int = 14000
+    EXTRACTION_PROMPT_VERSION: str = "v2.0"
 
     CORS_ORIGINS: str = "http://localhost:5173"
 

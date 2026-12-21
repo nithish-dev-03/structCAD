@@ -1,8 +1,9 @@
+import asyncio
 import re
 from collections import defaultdict
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.engineering.member_taxonomy import (
@@ -11,6 +12,7 @@ from app.engineering.member_taxonomy import (
     TASK_COMPATIBILITY_REGISTRY,
     FieldSpecTuple,
     MemberClassificationResult,
+    build_document_context_index,
     classify_structural_member,
     detect_group_label_ids,
     get_compatible_task_for_member_type,
@@ -29,6 +31,7 @@ from app.engineering.units import (
 )
 from app.models.engineering import (
     ExtractedRecord,
+    ExtractionChunk,
     MissingInformation,
     StructuralMember,
     ValidationResult,
@@ -603,7 +606,7 @@ async def check_member_cad_eligibility(
         classification = classify_structural_member(
             member_id=target_member,
             records=member_records,
-            document_texts=document_texts,
+            context_index=await asyncio.to_thread(build_document_context_index, document_texts),
             existing_member=existing_member,
         )
 
@@ -846,6 +849,47 @@ async def check_member_cad_eligibility(
             }
         )
 
+    # Block CAD readiness when relevant documents still have unresolved/partial/quota-blocked extraction chunks
+    incomplete_chunks = (
+        await db.scalars(
+            select(ExtractionChunk).where(
+                ExtractionChunk.project_id == project_id,
+                ExtractionChunk.owner_id == owner_id,
+                ExtractionChunk.status.in_(
+                    ["failed", "retry_pending", "blocked_by_quota", "processing", "pending"]
+                ),
+                or_(
+                    ExtractionChunk.last_error_category.is_(None),
+                    ExtractionChunk.last_error_category != "not_configured",
+                ),
+            )
+        )
+    ).all()
+    relevant_doc_ids = {
+        d.id
+        for d in docs
+        if drawing_type == "architectural_plan_review" or d.category != "architectural_drawing"
+    }
+    relevant_incomplete = [c for c in incomplete_chunks if c.document_id in relevant_doc_ids]
+    extraction_incomplete = bool(relevant_incomplete)
+    if extraction_incomplete:
+        affected_doc_names = sorted(
+            {
+                d.filename
+                for d in docs
+                if d.id in {c.document_id for c in relevant_incomplete}
+            }
+        )
+        eval_res["failed_rules"].append(
+            {
+                "rule_code": "EXTRACTION_INCOMPLETE",
+                "message": (
+                    f"{len(relevant_incomplete)} extraction chunk(s) remain incomplete/failed/blocked on "
+                    f"{', '.join(affected_doc_names[:3])}; retry failed chunks before CAD generation."
+                ),
+            }
+        )
+
     unverified_fields: list[dict[str, Any]] = []
     verified_fields: dict[str, ExtractedRecord] = {}
     verified_multi: dict[str, list[ExtractedRecord]] = defaultdict(list)
@@ -908,6 +952,9 @@ async def check_member_cad_eligibility(
     elif missing_source_documents:
         gate_status = "GENERATION_BLOCKED"
         eligibility_code = "MISSING_SOURCE_DOCUMENTS"
+    elif extraction_incomplete:
+        gate_status = "GENERATION_BLOCKED"
+        eligibility_code = "EXTRACTION_INCOMPLETE"
     elif eval_res["failed_rules"]:
         gate_status = "GENERATION_BLOCKED"
         eligibility_code = "GENERATION_BLOCKED"
@@ -1141,13 +1188,16 @@ async def run_deterministic_validation(
             for fname, desc in default_task_specs:
                 active_missing_keys[(None, fname)] = ("critical", desc)
     else:
-        for member_id in sorted(raw_by_member):
+        context_index = await asyncio.to_thread(build_document_context_index, document_texts)
+        for m_idx, member_id in enumerate(sorted(raw_by_member)):
+            if m_idx > 0 and m_idx % 25 == 0:
+                await asyncio.sleep(0)
             m_records = raw_by_member[member_id]
             fields_map = by_member_fields[member_id]
             cls_res = classify_structural_member(
                 member_id=member_id,
                 records=m_records,
-                document_texts=document_texts,
+                context_index=context_index,
                 existing_member=members_by_code.get(member_id),
             )
             await _sync_structural_member(
@@ -1419,6 +1469,39 @@ async def run_deterministic_validation(
                 rule_code="DETERMINISTIC_SUITE_PASSED",
                 status="passed",
                 message="All task-specific dimensions, bar parameters, and consistency rules passed.",
+            )
+        )
+
+    # Surface incomplete/partial/quota-blocked extraction chunks in deterministic validation
+    val_incomplete_chunks = (
+        await db.scalars(
+            select(ExtractionChunk).where(
+                ExtractionChunk.project_id == project_id,
+                ExtractionChunk.owner_id == owner_id,
+                ExtractionChunk.status.in_(
+                    ["failed", "retry_pending", "blocked_by_quota", "processing", "pending"]
+                ),
+                or_(
+                    ExtractionChunk.last_error_category.is_(None),
+                    ExtractionChunk.last_error_category != "not_configured",
+                ),
+            )
+        )
+    ).all()
+    if val_incomplete_chunks:
+        validation_rows.append(
+            ValidationResult(
+                project_id=project_id,
+                owner_id=owner_id,
+                task_type=task_type,
+                member_id=None,
+                rule_code="EXTRACTION_INCOMPLETE",
+                status="failed",
+                message=(
+                    f"{len(val_incomplete_chunks)} AI extraction chunk(s) remain incomplete/failed/blocked_by_quota. "
+                    "Retry failed chunks in AI Processing before finalizing CAD readiness."
+                ),
+                details={"incomplete_chunk_count": len(val_incomplete_chunks)},
             )
         )
 

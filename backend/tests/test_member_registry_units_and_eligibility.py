@@ -389,3 +389,53 @@ async def test_verified_conflicts_missing_provenance_and_bad_units_block_cad(tes
     assert badunit_elig["eligible"] is False
     assert badunit_elig["eligibility_code"] == "UNIT_VALIDATION_ERROR"
     assert len(badunit_elig["unit_errors"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_member_ids_with_slash_route_and_confirm_classification(test_client):
+    """Ensure member IDs containing slashes (e.g. C20/16 or C20%2F16) resolve in confirm-classification & eligibility routes."""
+    _, tokens = await register_and_login(test_client, "slash_pe@struct.io", "Slash PE")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+    pid = (
+        await test_client.post(
+            "/api/v1/projects",
+            headers=headers,
+            json={"name": "Slash Member IDs", "code": "SL-01"},
+        )
+    ).json()["id"]
+
+    await _add_record(
+        test_client,
+        headers,
+        pid,
+        member_id="C20/16",
+        member_type="column",
+        field_name="width",
+        field_value="1500",
+        unit="mm",
+        verify=True,
+    )
+
+    confirm_resp = await test_client.post(
+        f"/api/v1/projects/{pid}/members/C20%2F16/confirm-classification",
+        headers=headers,
+        json={
+            "member_type": "isolated_footing",
+            "notes": "Confirmed by engineer in Completeness & Validation",
+        },
+    )
+    assert confirm_resp.status_code == 200, confirm_resp.text
+    confirmed = confirm_resp.json()
+    assert confirmed["member_id"] == "C20/16"
+    assert confirmed["member_type"] == "isolated_footing"
+    assert confirmed["classification_status"] == "confirmed"
+
+    elig_resp = await test_client.get(
+        f"/api/v1/projects/{pid}/members/C20%2F16/eligibility?drawing_type=footing_reinforcement_detail",
+        headers=headers,
+    )
+    assert elig_resp.status_code == 200, elig_resp.text
+    elig_data = elig_resp.json()
+    assert elig_data["member_id"] == "C20/16"
+    assert elig_data["member_type"] == "isolated_footing"
+    assert elig_data["classification_status"] == "confirmed"

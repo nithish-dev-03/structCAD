@@ -1,7 +1,7 @@
 import React from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
-import { FileSearch, CheckCircle2, AlertTriangle, Cpu, ShieldAlert } from "lucide-react";
+import { FileSearch, CheckCircle2, AlertTriangle, Cpu, ShieldAlert, FileDown } from "lucide-react";
 import { toast } from "sonner";
 import { documentService, workflowService } from "@/services/projectService";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -249,6 +249,20 @@ export function DocumentAnalysisPage() {
     setPendingBulkConfirm(null);
   };
 
+  const exportPdfMutation = useMutation({
+    mutationFn: () =>
+      workflowService.downloadCompleteAnalysisPdf(
+        activeProjectId!,
+        jobs[0]?.task_type || "all_members_validation"
+      ),
+    onSuccess: () => {
+      toast.success("Downloaded complete engineering analysis PDF");
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to export analysis PDF");
+    },
+  });
+
   const handleSearchChange = (value: string) => {
     setSearch(value);
     setPage(1);
@@ -295,10 +309,22 @@ export function DocumentAnalysisPage() {
         title="Document Analysis & Provenance"
         description="Inspect extracted dimensions, reinforcement parameters, annotations, and source provenance. Missing fields remain null and are never silently filled."
         actions={
-          <Button size="sm" variant="outline" onClick={() => navigate("/processing")}>
-            <Cpu className="h-4 w-4" />
-            AI Processing
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => exportPdfMutation.mutate()}
+              disabled={exportPdfMutation.isPending}
+              title="Download complete PDF report including all extracted records, conflicts, and provenance"
+            >
+              <FileDown className="h-4 w-4" />
+              {exportPdfMutation.isPending ? "Generating PDF..." : "Export Complete Analysis PDF"}
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => navigate("/processing")}>
+              <Cpu className="h-4 w-4" />
+              AI Processing
+            </Button>
+          </div>
         }
       />
 
@@ -566,9 +592,18 @@ export function DocumentAnalysisPage() {
                       <TableCell className="font-mono text-xs">{rec.field_name}</TableCell>
                       <TableCell className="font-mono text-xs">
                         {rec.field_value !== null ? (
-                          <span>
-                            {rec.field_value} {rec.unit ?? ""}
-                          </span>
+                          <div>
+                            <span>
+                              {rec.field_value} {rec.unit ?? ""}
+                            </span>
+                            {rec.normalized_value &&
+                              (rec.normalized_value !== rec.field_value ||
+                                (rec.normalized_unit && rec.normalized_unit !== rec.unit)) && (
+                                <div className="text-[10px] text-muted-foreground">
+                                  norm: {rec.normalized_value} {rec.normalized_unit ?? ""}
+                                </div>
+                              )}
+                          </div>
                         ) : (
                           <Badge variant="danger">NULL (Missing)</Badge>
                         )}
@@ -576,6 +611,7 @@ export function DocumentAnalysisPage() {
                       <TableCell className="max-w-xs text-xs">
                         <div className="truncate font-medium">
                           {rec.source_reference ?? "Unspecified source"}
+                          {rec.revision ? ` (Rev ${rec.revision})` : ""}
                         </div>
                         {rec.original_text && (
                           <div className="truncate text-[11px] text-muted-foreground">

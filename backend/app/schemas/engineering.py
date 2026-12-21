@@ -68,7 +68,45 @@ class ExtractedRecordRead(BaseModel):
     verification_status: str
     is_inferred: bool
     notes: Optional[str]
+    normalized_value: Optional[str] = None
+    normalized_unit: Optional[str] = None
+    drawing_number: Optional[str] = None
+    revision: Optional[str] = None
     created_at: datetime
+
+
+class ExtractionChunkRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    project_id: str
+    document_id: str
+    chunk_index: int
+    source_reference: str
+    section_context: Optional[str] = None
+    content_hash: str
+    extraction_version: str
+    extraction_method: str
+    status: str
+    attempt_count: int
+    last_error_category: Optional[str] = None
+    last_error_message: Optional[str] = None
+    next_retry_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ChunkRetryResponse(BaseModel):
+    project_id: str
+    document_id: Optional[str] = None
+    retried_chunks: int
+    succeeded_chunks: int
+    failed_chunks: int
+    retry_pending_chunks: int
+    blocked_by_quota_chunks: int
+    new_records_created: int
+    ai_status: str
+    message: str
 
 
 class MissingInformationRead(BaseModel):

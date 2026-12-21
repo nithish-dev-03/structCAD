@@ -80,6 +80,7 @@ export type ProvenanceMethod =
   | "deterministic_parser"
   | "deterministic_table_extraction"
   | "deterministic_regex_extraction"
+  | "ezdxf_entity_extraction"
   | "pdf_text_extraction"
   | "gemini_structured_extraction"
   | "gemini_vision_ocr"
@@ -105,7 +106,43 @@ export interface ExtractedRecord {
   verification_status: "unverified" | "verified" | "conflicting" | "rejected" | "user_provided";
   is_inferred: boolean;
   notes: string | null;
+  normalized_value?: string | null;
+  normalized_unit?: string | null;
+  drawing_number?: string | null;
+  revision?: string | null;
   created_at: string;
+}
+
+export interface ChunkRetryResponse {
+  project_id: string;
+  document_id?: string | null;
+  retried_chunks: number;
+  succeeded_chunks: number;
+  failed_chunks: number;
+  retry_pending_chunks: number;
+  blocked_by_quota_chunks: number;
+  new_records_created: number;
+  ai_status: string;
+  message: string;
+}
+
+export interface ExtractionChunkRead {
+  id: string;
+  project_id: string;
+  document_id: string;
+  chunk_index: number;
+  source_reference: string;
+  section_context?: string | null;
+  content_hash: string;
+  extraction_version: string;
+  extraction_method: string;
+  status: string;
+  attempt_count: number;
+  last_error_category?: string | null;
+  last_error_message?: string | null;
+  next_retry_at?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface MissingInformationItem {
@@ -215,6 +252,7 @@ export interface AIDocumentInsight {
   document_id?: string;
   filename: string;
   category?: string;
+  relevance_to_task?: "primary" | "supporting_reference" | "not_relevant_to_task" | string;
   detected_document_type?: string;
   drawing_number?: string | null;
   revision?: string | null;
@@ -222,6 +260,14 @@ export interface AIDocumentInsight {
   status_label?: string;
   ai_status?: string;
   deterministic_status?: string;
+  document_status?: string;
+  total_chunks?: number;
+  successful_chunks?: number;
+  failed_chunks?: number;
+  pending_chunks?: number;
+  retry_pending_chunks?: number;
+  blocked_by_quota_chunks?: number;
+  retried_chunks?: number;
   pages_processed?: number;
   tables_detected?: number;
   tables_processed?: number;
@@ -245,6 +291,8 @@ export interface WorkflowResultSummary {
   missing_count?: number;
   conflict_count?: number;
   unverified_count?: number;
+  partial_docs_count?: number;
+  incomplete_chunks_count?: number;
   retrieved_references_count?: number;
   ai_summary_message?: string;
   ai_insights?: AIDocumentInsight[];

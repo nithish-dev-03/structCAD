@@ -18,6 +18,7 @@ from app.document_processors.classifier import (
     validate_file_magic_and_extension,
 )
 from app.document_processors.registry import ProcessorRegistry
+from app.extraction.chunk_manager import compute_normalized_value
 from app.models.engineering import ExtractedRecord
 from app.models.project import Document, DocumentChunk, DocumentVersion
 from app.repositories.project_repo import ProjectRepository
@@ -179,6 +180,9 @@ class DocumentService:
             if key in existing_keys:
                 continue
             existing_keys.add(key)
+            norm_val, norm_unit = compute_normalized_value(
+                cand.field_name, cand.field_value, cand.unit
+            )
             db.add(
                 ExtractedRecord(
                     project_id=project_id,
@@ -189,6 +193,8 @@ class DocumentService:
                     field_name=cand.field_name,
                     field_value=cand.field_value,
                     unit=cand.unit,
+                    normalized_value=norm_val,
+                    normalized_unit=norm_unit,
                     source_reference=cand.source_reference,
                     original_text=cand.original_text,
                     extraction_method=cand.extraction_method,

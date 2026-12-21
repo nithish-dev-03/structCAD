@@ -547,30 +547,89 @@ class PDFProcessor(DocumentProcessor):
         self.ocr_provider = ocr_provider or UnavailableOCRProvider()
 
     @staticmethod
-    def _extract_page_tables(page: pymupdf.Page) -> tuple[list[list[list[str]]], bool]:
-        """Extract clean cell matrices from a PDF page while avoiding CAD vector stalls."""
+    def _clean_extracted_table(raw_table: list[list[Any]]) -> list[list[str]]:
+        cleaned_rows: list[list[str]] = []
+        for r_idx, row in enumerate(raw_table):
+            cleaned_row = [
+                _clean_pdf_cell(cell, is_header=(r_idx == 0)) for cell in row
+            ]
+            if any(cleaned_row):
+                cleaned_rows.append(cleaned_row)
+        return cleaned_rows
+
+    @staticmethod
+    def _extract_page_tables(page: pymupdf.Page) -> tuple[list[list[list[str]]], bool, int]:
+        """Extract bordered and borderless tables from a PDF page while avoiding CAD vector stalls."""
         drawings = page.get_drawings()
         is_cad_dense = len(drawings) > _MAX_DRAWINGS_FOR_VECTOR_TABLE_SCAN
         if is_cad_dense:
-            return [], True
+            return [], True, 0
 
         cleaned_tables: list[list[list[str]]] = []
+        borderless_count = 0
         finder = page.find_tables()
         raw_tables = finder.tables if finder else []
         for tbl in raw_tables:
-            extracted = tbl.extract() or []
-            if not extracted or len(extracted) < 2:
-                continue
-            cleaned_rows: list[list[str]] = []
-            for r_idx, row in enumerate(extracted):
-                cleaned_row = [
-                    _clean_pdf_cell(cell, is_header=(r_idx == 0)) for cell in row
-                ]
-                if any(cleaned_row):
-                    cleaned_rows.append(cleaned_row)
+            cleaned_rows = PDFProcessor._clean_extracted_table(tbl.extract() or [])
             if len(cleaned_rows) >= 2:
                 cleaned_tables.append(cleaned_rows)
-        return cleaned_tables, False
+                if len(drawings) == 0:
+                    borderless_count += 1
+
+        # Fallback: detect borderless schedules aligned in text columns when no vector-grid tables were found
+        # Skip on vector-heavy CAD plots (>1500 drawings) to avoid stalling table heuristics.
+        if not cleaned_tables and len(drawings) <= 1500:
+            try:
+                text_finder = page.find_tables(strategy="text")
+                for tbl in (text_finder.tables if text_finder else []):
+                    cleaned_rows = PDFProcessor._clean_extracted_table(tbl.extract() or [])
+                    if len(cleaned_rows) >= 2 and max(len(r) for r in cleaned_rows) >= 3:
+                        non_empty_headers = sum(1 for c in cleaned_rows[0] if c.strip())
+                        if non_empty_headers >= 2:
+                            cleaned_tables.append(cleaned_rows)
+                            borderless_count += 1
+            except Exception:
+                pass
+
+        return cleaned_tables, False, borderless_count
+
+    @staticmethod
+    def _compute_image_coverage_ratio(page: pymupdf.Page) -> tuple[int, float]:
+        images = page.get_images(full=True)
+        if not images:
+            return 0, 0.0
+        page_area = float(page.rect.get_area() or 1.0)
+        covered_area = 0.0
+        for img in images[:20]:
+            xref = img[0]
+            try:
+                for rect in page.get_image_rects(xref):
+                    clipped = rect & page.rect
+                    if not clipped.is_empty:
+                        covered_area += float(clipped.get_area())
+            except Exception:
+                continue
+        return len(images), min(1.0, round(covered_area / page_area, 3))
+
+    @staticmethod
+    def _should_trigger_ocr(
+        *,
+        native_text: str,
+        image_count: int,
+        image_coverage_ratio: float,
+        table_count: int,
+    ) -> tuple[bool, str | None]:
+        """Decide whether a page requires OCR using image coverage and extraction quality signals."""
+        if image_count == 0:
+            return False, None
+        text_len = len(native_text.strip())
+        if text_len < 40:
+            return True, "minimal_native_text_with_images"
+        alnum_chars = sum(1 for ch in native_text if ch.isalnum())
+        alpha_density = alnum_chars / max(1, text_len)
+        if image_coverage_ratio >= 0.35 and table_count == 0 and (text_len < 250 or alpha_density < 0.35):
+            return True, f"high_image_coverage({image_coverage_ratio:.2f})_with_low_structured_text"
+        return False, None
 
     @staticmethod
     def _extract_spatial_text(page: pymupdf.Page) -> str:
@@ -596,18 +655,21 @@ class PDFProcessor(DocumentProcessor):
         scanned_pages: list[int] = []
         ocr_pages: list[int] = []
         ocr_methods_used: list[str] = []
+        ocr_trigger_reasons: dict[int, str] = {}
         cad_dense_pages: list[int] = []
         table_references: list[str] = []
         structured_candidates: list[CandidateExtraction] = []
         tables_detected = 0
         tables_processed = 0
+        borderless_tables_detected = 0
 
         with pymupdf.open(file_path) as doc:
             page_count = len(doc)
             pdf_meta = dict(doc.metadata or {})
             for idx, page in enumerate(doc, start=1):
                 native_text = self._extract_spatial_text(page)
-                page_tables, is_cad_dense = self._extract_page_tables(page)
+                page_tables, is_cad_dense, borderless_cnt = self._extract_page_tables(page)
+                borderless_tables_detected += borderless_cnt
                 if is_cad_dense:
                     cad_dense_pages.append(idx)
 
@@ -660,11 +722,19 @@ class PDFProcessor(DocumentProcessor):
                         )
                     )
 
-                is_ocr_page = len(native_text) < 40 and len(page.get_images()) > 0
+                img_count, img_coverage = self._compute_image_coverage_ratio(page)
+                is_ocr_page, ocr_reason = self._should_trigger_ocr(
+                    native_text=native_text,
+                    image_count=img_count,
+                    image_coverage_ratio=img_coverage,
+                    table_count=len(page_tables),
+                )
                 ocr_text = ""
                 ocr_method_used = ""
                 if is_ocr_page:
                     scanned_pages.append(idx)
+                    if ocr_reason:
+                        ocr_trigger_reasons[idx] = ocr_reason
                     if self.ocr_provider.is_available():
                         pix = page.get_pixmap(dpi=200)
                         ocr_text = (
@@ -761,10 +831,12 @@ class PDFProcessor(DocumentProcessor):
                 "pages_processed": page_count,
                 "tables_detected": tables_detected,
                 "tables_processed": tables_processed,
+                "borderless_tables_detected": borderless_tables_detected,
                 "table_references": table_references[:40],
                 "cad_dense_pages": cad_dense_pages,
                 "scanned_pages": scanned_pages,
                 "ocr_pages": ocr_pages,
+                "ocr_trigger_reasons": {str(k): v for k, v in ocr_trigger_reasons.items()},
                 "ocr_used": bool(ocr_pages),
                 "ocr_status": ocr_status,
                 "ocr_method": sorted(set(ocr_methods_used))[0] if ocr_methods_used else None,

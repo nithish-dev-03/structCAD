@@ -567,11 +567,65 @@ _ID_HINT_PATTERNS: list[tuple[re.Pattern[str], CanonicalMemberType]] = [
 ]
 
 
-def _match_member_context(member_id: str, text_blobs: list[tuple[str, str]]) -> list[ClassificationEvidence]:
+_ANY_CONTEXT_LINE_RE = re.compile(
+    r"(?:bored[\s\-]*pile|pile[\s\-]*cap|staircase|waist\s+slab|"
+    r"(?:deck|cantilever|two[\s\-]*way|one[\s\-]*way)\s+slab|bridge\s+deck|"
+    r"cross[\s\-]*beam|diaphragm|girder|pier|abutment|footing|column|beam)",
+    re.IGNORECASE,
+)
+_CTX_TOKEN_RE = re.compile(r"[A-Z0-9]+(?:[\-_/.][A-Z0-9]+)*")
+
+
+def build_document_context_index(
+    text_blobs: list[tuple[str, str]],
+) -> dict[str, list[tuple[str, str, CanonicalMemberType, str]]]:
+    """Single-pass O(lines) inverted index mapping tokens on context-bearing lines to member types."""
+    index: dict[str, list[tuple[str, str, CanonicalMemberType, str]]] = defaultdict(list)
+    for source_ref, blob in text_blobs:
+        for raw_line in blob.splitlines():
+            if not raw_line.strip() or not _ANY_CONTEXT_LINE_RE.search(raw_line):
+                continue
+            matched_type: CanonicalMemberType | None = None
+            matched_desc = ""
+            for pat, mtype, desc in _TEXT_CONTEXT_PATTERNS:
+                if pat.search(raw_line):
+                    matched_type = mtype
+                    matched_desc = desc
+                    break
+            if matched_type is None:
+                continue
+            line_clean = raw_line.strip()
+            seen_tokens: set[str] = set()
+            for tok in _CTX_TOKEN_RE.findall(line_clean.upper()):
+                if tok not in seen_tokens:
+                    seen_tokens.add(tok)
+                    index[tok].append((source_ref, line_clean, matched_type, matched_desc))
+    return index
+
+
+def _match_member_context(
+    member_id: str,
+    text_blobs: list[tuple[str, str]],
+    context_index: dict[str, list[tuple[str, str, CanonicalMemberType, str]]] | None = None,
+) -> list[ClassificationEvidence]:
     """Search document/text lines referencing member_id for engineering type descriptors."""
     findings: list[ClassificationEvidence] = []
     escaped = re.escape(member_id)
     id_re = re.compile(rf"\b{escaped}\b", re.IGNORECASE)
+    if context_index is not None:
+        for source_ref, line, mtype, desc in context_index.get(member_id.strip().upper(), []):
+            if id_re.search(line):
+                findings.append(
+                    ClassificationEvidence(
+                        signal_type="document_context",
+                        inferred_type=mtype,
+                        weight=0.82,
+                        detail=f"Matched {desc} alongside '{member_id}': {line[:120]}",
+                        source_reference=source_ref,
+                    )
+                )
+        return findings
+
     for source_ref, blob in text_blobs:
         for line in blob.splitlines():
             if not id_re.search(line):
@@ -596,6 +650,7 @@ def classify_structural_member(
     member_id: str,
     records: list[Any],
     document_texts: list[tuple[str, str]] | None = None,
+    context_index: dict[str, list[tuple[str, str, CanonicalMemberType, str]]] | None = None,
     existing_member: Any | None = None,
 ) -> MemberClassificationResult:
     """Classify a structural member using multi-signal provenance (registry, labels, context, fields).
@@ -701,7 +756,7 @@ def classify_structural_member(
         if norm_type != "unknown":
             if ver_status == "verified" or method == "user_provided":
                 w = 0.96
-            elif method in {"deterministic_parser", "deterministic_table_extraction", "merged_extraction"}:
+            elif method in {"deterministic_parser", "deterministic_table_extraction", "merged_extraction", "ezdxf_entity_extraction"}:
                 w = 0.92
             elif method in {"ai_structured_extraction", "gemini_structured_extraction"}:
                 w = max(0.65, min(0.9, float(getattr(rec, "confidence", None) or 0.78)))
@@ -789,8 +844,10 @@ def classify_structural_member(
         )
 
     # 3. Document text / GA drawing context mentioning member_id
-    if document_texts:
-        ctx_hits = _match_member_context(clean_id, document_texts)
+    if context_index is not None or document_texts:
+        ctx_hits = _match_member_context(
+            clean_id, document_texts or [], context_index=context_index
+        )
         for hit in ctx_hits[:6]:
             inferred = hit.inferred_type  # type: ignore[assignment]
             scores[inferred] = max(scores[inferred], hit.weight)  # type: ignore[index]

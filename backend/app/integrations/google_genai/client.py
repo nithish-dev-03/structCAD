@@ -1,4 +1,5 @@
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
@@ -20,14 +21,31 @@ class GeminiAPIError(RuntimeError):
         *,
         error_category: str,
         is_retryable: bool = False,
+        is_quota_exhausted: bool = False,
+        retry_after_seconds: float | None = None,
     ) -> None:
         super().__init__(message)
         self.error_category = error_category
         self.is_retryable = is_retryable
+        self.is_quota_exhausted = is_quota_exhausted
+        self.retry_after_seconds = retry_after_seconds
+
+
+@dataclass(frozen=True)
+class GeminiErrorInfo:
+    error_category: str
+    is_retryable: bool
+    is_quota_exhausted: bool
+    retry_after_seconds: float | None
+    diagnostic_message: str
 
 
 _SENSITIVE_KEY_RE = re.compile(
-    r"(AIza[0-9A-Za-z\-_]{10,}|AQ\.[0-9A-Za-z\-_\.]{10,}|(key|token|api_key)=[^&\s'\"]+)",
+    r"(AIza[0-9A-Za-z\-_]{10,}|AQ\.[0-9A-Za-z\-_\.]{10,}|(key|token|api_key|authorization)=[^&\s'\"]+)",
+    re.IGNORECASE,
+)
+_RETRY_AFTER_RE = re.compile(
+    r"(?:retry(?:\s+after|\s+in|_delay)?\s*[:=]?\s*|please\s+retry\s+in\s+)(\d+(?:\.\d+)?)\s*(s|sec|seconds|ms)?",
     re.IGNORECASE,
 )
 
@@ -39,39 +57,150 @@ def redact_sensitive_text(raw: Any) -> str:
     return _SENSITIVE_KEY_RE.sub("[REDACTED]", text)[:400]
 
 
-def classify_gemini_exception(exc: Exception) -> tuple[str, bool, str]:
-    """Classify Gemini/LangChain exceptions into actionable categories & retryability.
+def extract_retry_after_seconds(exc: Exception) -> float | None:
+    raw_retry = getattr(exc, "retry_after", None)
+    if isinstance(raw_retry, (int, float)) and raw_retry >= 0:
+        return float(raw_retry)
+    text = str(exc or "")
+    m = _RETRY_AFTER_RE.search(text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "s").lower()
+    if unit == "ms":
+        return val / 1000.0
+    return val
 
-    Returns (error_category, is_retryable, safe_diagnostic_message).
-    """
+
+def classify_gemini_exception_detailed(exc: Exception) -> GeminiErrorInfo:
+    """Classify Gemini/LangChain exceptions with retryability, quota detection, and retry guidance."""
+    if isinstance(exc, GeminiAPIError):
+        return GeminiErrorInfo(
+            error_category=exc.error_category,
+            is_retryable=exc.is_retryable,
+            is_quota_exhausted=exc.is_quota_exhausted,
+            retry_after_seconds=exc.retry_after_seconds,
+            diagnostic_message=redact_sensitive_text(exc),
+        )
+
     safe_msg = redact_sensitive_text(exc)
     low = f"{type(exc).__name__} {safe_msg}".lower()
+    retry_after = extract_retry_after_seconds(exc)
 
     if isinstance(exc, AIConfigurationError):
-        return "not_configured", False, safe_msg
+        return GeminiErrorInfo("not_configured", False, False, None, safe_msg)
     if isinstance(exc, ValidationError) or "validationerror" in low or "pydantic" in low:
-        return "validation_error", False, f"Structured output failed schema validation: {safe_msg}"
+        return GeminiErrorInfo(
+            "validation_error",
+            False,
+            False,
+            None,
+            f"Structured output failed schema validation: {safe_msg}",
+        )
     if "jsondecodeerror" in low or "invalid json" in low or "outputparserexception" in low:
-        return "invalid_response", False, f"Gemini returned an unparseable structured response: {safe_msg}"
+        return GeminiErrorInfo(
+            "invalid_response",
+            False,
+            False,
+            None,
+            f"Gemini returned an unparseable structured response: {safe_msg}",
+        )
     if isinstance(exc, (TimeoutError, asyncio_timeout_type())) or any(
         tok in low for tok in ("timeout", "timed out", "deadlineexceeded", "deadline exceeded", "504")
     ):
-        return "timeout", True, f"Gemini API request timed out: {safe_msg}"
-    if any(tok in low for tok in ("401", "403", "unauthenticated", "permissiondenied", "api key not valid", "invalid api key")):
-        return "auth_error", False, f"Gemini API authentication/permission failure: {safe_msg}"
-    if any(tok in low for tok in ("quota", "billing", "insufficient", "exhausted_quota")):
-        return "quota_exceeded", False, f"Gemini API quota exceeded: {safe_msg}"
+        return GeminiErrorInfo(
+            "timeout",
+            True,
+            False,
+            retry_after,
+            f"Gemini API request timed out: {safe_msg}",
+        )
+    if any(
+        tok in low
+        for tok in ("401", "403", "unauthenticated", "permissiondenied", "api key not valid", "invalid api key")
+    ):
+        return GeminiErrorInfo(
+            "auth_error",
+            False,
+            False,
+            None,
+            f"Gemini API authentication/permission failure: {safe_msg}",
+        )
+    if any(
+        tok in low
+        for tok in (
+            "quota",
+            "billing",
+            "insufficient",
+            "exhausted_quota",
+            "limit: 0",
+            "daily limit",
+            "free_tier_requests",
+        )
+    ):
+        return GeminiErrorInfo(
+            "quota_exceeded",
+            False,
+            True,
+            retry_after,
+            f"Gemini API quota exhausted: {safe_msg}",
+        )
     if any(tok in low for tok in ("429", "resourceexhausted", "rate limit", "too many requests")):
-        return "rate_limit", True, f"Gemini API rate limited: {safe_msg}"
-    if any(tok in low for tok in ("500", "502", "503", "serviceunavailable", "internalservererror", "unavailable", "connection")):
-        return "server_error", True, f"Gemini API temporary service error: {safe_msg}"
+        return GeminiErrorInfo(
+            "rate_limit",
+            True,
+            False,
+            retry_after,
+            f"Gemini API rate limited: {safe_msg}",
+        )
+    if any(
+        tok in low
+        for tok in ("500", "502", "503", "serviceunavailable", "internalservererror", "unavailable", "connection")
+    ):
+        return GeminiErrorInfo(
+            "server_error",
+            True,
+            False,
+            retry_after,
+            f"Gemini API temporary service error: {safe_msg}",
+        )
     if any(tok in low for tok in ("400", "invalidargument", "invalid argument", "unsupported")):
         if "unsupported" in low:
-            return "unsupported_content", False, f"Gemini rejected unsupported content: {safe_msg}"
-        return "invalid_request", False, f"Gemini rejected invalid request: {safe_msg}"
+            return GeminiErrorInfo(
+                "unsupported_content",
+                False,
+                False,
+                None,
+                f"Gemini rejected unsupported content: {safe_msg}",
+            )
+        return GeminiErrorInfo(
+            "invalid_request",
+            False,
+            False,
+            None,
+            f"Gemini rejected invalid request: {safe_msg}",
+        )
     if "empty" in low:
-        return "empty_response", False, f"Gemini returned an empty response: {safe_msg}"
-    return "unknown_error", False, f"Gemini extraction error ({type(exc).__name__}): {safe_msg}"
+        return GeminiErrorInfo(
+            "empty_response",
+            False,
+            False,
+            None,
+            f"Gemini returned an empty response: {safe_msg}",
+        )
+    return GeminiErrorInfo(
+        "unknown_error",
+        False,
+        False,
+        None,
+        f"Gemini extraction error ({type(exc).__name__}): {safe_msg}",
+    )
+
+
+def classify_gemini_exception(exc: Exception) -> tuple[str, bool, str]:
+    """Backward-compatible wrapper returning (error_category, is_retryable, safe_diagnostic_message)."""
+    info = classify_gemini_exception_detailed(exc)
+    return info.error_category, info.is_retryable, info.diagnostic_message
 
 
 def asyncio_timeout_type() -> type[BaseException]:
