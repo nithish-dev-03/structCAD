@@ -7,7 +7,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command, interrupt
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -20,9 +20,10 @@ from app.document_processors.classifier import (
 )
 from app.document_processors.registry import ProcessorRegistry
 from app.embeddings.vector_store import ProjectVectorStore
+from app.extraction.schemas import StructuredEngineeringExtraction
 from app.extraction.service import StructuralExtractor, get_default_extractor
 from app.models.engineering import ExtractedRecord, StructuralMember
-from app.models.project import Document, Project
+from app.models.project import Document, DocumentChunk, Project
 from app.models.workflow import ProcessingJob, WorkflowCheckpoint
 from app.services.audit_service import record_audit_log
 from app.validation.rules import run_deterministic_validation
@@ -413,11 +414,27 @@ class StructuralWorkflowRunner:
         ).all()
         parsed_count = 0
         for doc in docs:
-            if doc.processing_status == "parsed" and doc.extracted_text and doc.extracted_text.strip():
+            meta = dict(doc.metadata_json or {})
+            needs_pdf_table_refresh = (
+                doc.file_extension == ".pdf"
+                and "tables_detected" not in meta
+                and bool(doc.storage_key)
+            )
+            if (
+                doc.processing_status == "parsed"
+                and doc.extracted_text
+                and doc.extracted_text.strip()
+                and not needs_pdf_table_refresh
+            ):
                 parsed_count += 1
                 continue
-            file_path = safe_resolve_path(settings.upload_path, Path(doc.storage_key).name)
-            if not file_path.exists():
+            try:
+                file_path = safe_resolve_path(settings.upload_path, Path(doc.storage_key).name)
+            except ValueError:
+                file_path = None
+            if file_path is None or not file_path.exists():
+                if doc.extracted_text and doc.extracted_text.strip():
+                    parsed_count += 1
                 continue
             parsed, _ = await asyncio.to_thread(
                 self.registry.process_file, file_path, doc.filename
@@ -427,6 +444,10 @@ class StructuralWorkflowRunner:
             if prev_meta.get("category_override"):
                 updated_meta["category_override"] = True
                 updated_meta["classification_source"] = "user_override"
+            elif prev_meta.get("classification_source") in {"ai_gemini", "deterministic_parser", "user_override"}:
+                for k in ("classification_source", "classification_confidence", "classification_reason"):
+                    if k in prev_meta:
+                        updated_meta[k] = prev_meta[k]
             else:
                 new_cat, cls_meta = await asyncio.to_thread(
                     self.document_classifier.classify, file_path, doc.filename, parsed
@@ -439,6 +460,24 @@ class StructuralWorkflowRunner:
             doc.extracted_text = parsed.extracted_text
             doc.metadata_json = updated_meta
             doc.error_message = "; ".join(parsed.warnings) if parsed.warnings else None
+            if parsed.chunks:
+                await self.db.execute(
+                    delete(DocumentChunk).where(
+                        DocumentChunk.document_id == doc.id,
+                        DocumentChunk.owner_id == state["owner_id"],
+                    )
+                )
+                for c_idx, ch in enumerate(parsed.chunks):
+                    self.db.add(
+                        DocumentChunk(
+                            project_id=state["project_id"],
+                            owner_id=state["owner_id"],
+                            document_id=doc.id,
+                            chunk_index=c_idx,
+                            source_reference=ch.source_reference,
+                            content=ch.content,
+                        )
+                    )
             parsed_count += 1
 
         logs = _append_log(
@@ -463,12 +502,52 @@ class StructuralWorkflowRunner:
         total_docs = max(len(docs), 1)
         logs = list(state.get("logs", []))
         for idx, doc in enumerate(docs, start=1):
+            doc_meta = dict(doc.metadata_json or {})
+            pages_processed = int(
+                doc_meta.get("pages_processed")
+                or doc_meta.get("page_count")
+                or (len(doc_meta["sheets"]) if isinstance(doc_meta.get("sheets"), dict) else 1)
+            )
+            tables_detected = int(
+                doc_meta.get("tables_detected")
+                or (len(doc_meta["sheets"]) if isinstance(doc_meta.get("sheets"), dict) else 0)
+            )
+            tables_processed = int(
+                doc_meta.get("tables_processed")
+                or (len(doc_meta["sheets"]) if isinstance(doc_meta.get("sheets"), dict) else 0)
+            )
+            ocr_status = str(
+                doc_meta.get("ocr_status")
+                or (
+                    "completed"
+                    if doc_meta.get("ocr_used")
+                    else ("ocr_required" if doc.processing_status == "ocr_required" else "not_needed")
+                )
+            )
+            doc_warnings = [w.strip() for w in (doc.error_message or "").split("; ") if w.strip()]
+
             if is_non_design_reference_doc(doc.filename, doc.extracted_text, doc.category):
                 ai_insights.append(
                     {
                         "document_id": doc.id,
                         "filename": doc.filename,
+                        "category": doc.category,
                         "detected_document_type": "non_design_reference",
+                        "extraction_method": "skipped",
+                        "status_label": "Skipped",
+                        "ai_status": "skipped",
+                        "deterministic_status": "skipped",
+                        "pages_processed": pages_processed,
+                        "tables_detected": tables_detected,
+                        "tables_processed": tables_processed,
+                        "ocr_status": ocr_status,
+                        "ai_extracted_count": 0,
+                        "deterministic_extracted_count": 0,
+                        "reconciled_count": 0,
+                        "conflicting_count": 0,
+                        "missing_fields_count": 0,
+                        "warnings": doc_warnings,
+                        "failure_reason": None,
                         "summary": f"Skipped structural member extraction for '{doc.filename}' (non-design test matrix / dictionary / instructions).",
                         "annotations": [],
                         "missing_fields": [],
@@ -477,140 +556,300 @@ class StructuralWorkflowRunner:
                 )
                 continue
 
-            # Sync deterministic structured_candidates cleanly for spreadsheets/SDI if not yet persisted
+            # Sync deterministic structured_candidates cleanly for PDF tables, spreadsheets, DXF, SDI, and JSON
             try:
                 file_path = safe_resolve_path(get_settings().upload_path, Path(doc.storage_key).name)
             except ValueError:
                 file_path = None
             doc_created = 0
-            if file_path is not None and file_path.exists():
-                parsed_det, _ = await asyncio.to_thread(
-                    self.registry.process_file, file_path, doc.filename
+            det_candidates_count = 0
+            det_candidate_methods: list[str] = []
+            try:
+                if file_path is not None and file_path.exists():
+                    parsed_det, _ = await asyncio.to_thread(
+                        self.registry.process_file, file_path, doc.filename
+                    )
+                    det_candidates_count = len(parsed_det.structured_candidates)
+                    if parsed_det.metadata:
+                        pages_processed = int(parsed_det.metadata.get("pages_processed") or parsed_det.metadata.get("page_count") or pages_processed)
+                        tables_detected = int(parsed_det.metadata.get("tables_detected") or tables_detected)
+                        tables_processed = int(parsed_det.metadata.get("tables_processed") or tables_processed)
+                        ocr_status = str(parsed_det.metadata.get("ocr_status") or ocr_status)
+                    for cand in parsed_det.structured_candidates:
+                        det_candidate_methods.append(cand.extraction_method)
+                        existing_det = await self.db.scalar(
+                            select(ExtractedRecord).where(
+                                ExtractedRecord.project_id == state["project_id"],
+                                ExtractedRecord.document_id == doc.id,
+                                ExtractedRecord.member_id == cand.member_id,
+                                ExtractedRecord.field_name == cand.field_name,
+                                ExtractedRecord.field_value == cand.field_value,
+                                ExtractedRecord.source_reference == cand.source_reference,
+                            )
+                        )
+                        if existing_det:
+                            continue
+                        self.db.add(
+                            ExtractedRecord(
+                                project_id=state["project_id"],
+                                owner_id=state["owner_id"],
+                                document_id=doc.id,
+                                member_id=cand.member_id,
+                                member_type=cand.member_type,
+                                field_name=cand.field_name,
+                                field_value=cand.field_value,
+                                unit=cand.unit,
+                                source_reference=cand.source_reference,
+                                original_text=cand.original_text,
+                                extraction_method=cand.extraction_method,
+                                confidence=cand.confidence,
+                                verification_status="unverified",
+                                is_inferred=cand.is_inferred,
+                            )
+                        )
+                        created += 1
+                        doc_created += 1
+
+                if not doc.extracted_text or not doc.extracted_text.strip():
+                    ai_insights.append(
+                        {
+                            "document_id": doc.id,
+                            "filename": doc.filename,
+                            "category": doc.category,
+                            "detected_document_type": doc.category or "unclassified",
+                            "extraction_method": "ocr_required" if ocr_status == "ocr_required" else "empty",
+                            "status_label": "Needs review" if ocr_status == "ocr_required" else "Extraction failed",
+                            "ai_status": "skipped",
+                            "deterministic_status": "succeeded" if det_candidates_count > 0 else "empty",
+                            "pages_processed": pages_processed,
+                            "tables_detected": tables_detected,
+                            "tables_processed": tables_processed,
+                            "ocr_status": ocr_status,
+                            "ai_extracted_count": 0,
+                            "deterministic_extracted_count": det_candidates_count,
+                            "reconciled_count": 0,
+                            "conflicting_count": 0,
+                            "missing_fields_count": 0,
+                            "warnings": doc_warnings,
+                            "failure_reason": (
+                                "No machine-readable text extracted; OCR or manual review is required."
+                                if ocr_status == "ocr_required"
+                                else "Document produced no extractable text."
+                            ),
+                            "summary": doc.error_message or f"No readable text extracted from '{doc.filename}'.",
+                            "annotations": [],
+                            "missing_fields": [],
+                            "extracted_count": doc_created,
+                        }
+                    )
+                    continue
+                if doc.parser_used == "json_stdlib":
+                    ai_insights.append(
+                        {
+                            "document_id": doc.id,
+                            "filename": doc.filename,
+                            "category": doc.category,
+                            "detected_document_type": doc.category or "specification",
+                            "extraction_method": det_candidate_methods[0] if det_candidate_methods else "deterministic_parser",
+                            "status_label": "Deterministic extracted",
+                            "ai_status": "skipped",
+                            "deterministic_status": "succeeded" if det_candidates_count > 0 else "empty",
+                            "pages_processed": pages_processed,
+                            "tables_detected": tables_detected,
+                            "tables_processed": tables_processed,
+                            "ocr_status": ocr_status,
+                            "ai_extracted_count": 0,
+                            "deterministic_extracted_count": det_candidates_count,
+                            "reconciled_count": 0,
+                            "conflicting_count": 0,
+                            "missing_fields_count": 0,
+                            "warnings": doc_warnings,
+                            "failure_reason": None,
+                            "summary": f"Parsed structured JSON '{doc.filename}' ({doc_created} new candidate record(s), {det_candidates_count} total deterministic).",
+                            "annotations": [],
+                            "missing_fields": [],
+                            "extracted_count": doc_created,
+                        }
+                    )
+                    continue
+
+                # Update progress before external LLM call so UI polling shows active document progress
+                job = await self.db.get(ProcessingJob, state["job_id"])
+                if job:
+                    job.current_stage = "extract_structural_info"
+                    job.progress_percent = 45 + int((idx - 1) / total_docs * 20)
+                    job.logs = _append_log(
+                        {"logs": logs},
+                        "extract_structural_info",
+                        f"Extracting ({idx}/{len(docs)}): {doc.filename}",
+                    )
+                    await self.db.commit()
+
+                structured: StructuredEngineeringExtraction = await self.extractor.extract(
+                    filename=doc.filename,
+                    content=doc.extracted_text,
+                    task_type=state["task_type"],
                 )
-                for cand in parsed_det.structured_candidates:
-                    existing_det = await self.db.scalar(
+                # Re-verify project/document still exist after external LLM call before inserting records
+                if await self.db.get(Document, doc.id) is None:
+                    continue
+
+                for item in structured.items:
+                    src_ref = item.source_reference or doc.filename
+                    item_method = (
+                        item.extraction_method
+                        or structured.extraction_method
+                        or "gemini_structured_extraction"
+                    )
+                    existing = await self.db.scalar(
                         select(ExtractedRecord).where(
                             ExtractedRecord.project_id == state["project_id"],
                             ExtractedRecord.document_id == doc.id,
-                            ExtractedRecord.member_id == cand.member_id,
-                            ExtractedRecord.field_name == cand.field_name,
-                            ExtractedRecord.field_value == cand.field_value,
-                            ExtractedRecord.source_reference == cand.source_reference,
+                            ExtractedRecord.member_id == item.member_id,
+                            ExtractedRecord.field_name == item.field_name,
+                            ExtractedRecord.field_value == item.field_value,
+                            ExtractedRecord.source_reference == src_ref,
                         )
                     )
-                    if existing_det:
+                    if existing:
+                        if item_method == "merged_extraction" and existing.extraction_method != "merged_extraction":
+                            existing.extraction_method = "merged_extraction"
+                        if item.evidence_notes and not existing.notes:
+                            existing.notes = item.evidence_notes
                         continue
                     self.db.add(
                         ExtractedRecord(
                             project_id=state["project_id"],
                             owner_id=state["owner_id"],
                             document_id=doc.id,
-                            member_id=cand.member_id,
-                            member_type=cand.member_type,
-                            field_name=cand.field_name,
-                            field_value=cand.field_value,
-                            unit=cand.unit,
-                            source_reference=cand.source_reference,
-                            original_text=cand.original_text,
-                            extraction_method=cand.extraction_method,
-                            confidence=cand.confidence,
+                            member_id=item.member_id,
+                            member_type=item.member_type,
+                            field_name=item.field_name,
+                            field_value=item.field_value,
+                            unit=item.unit,
+                            source_reference=src_ref,
+                            original_text=item.original_text,
+                            extraction_method=item_method,
+                            confidence=item.confidence,
                             verification_status="unverified",
-                            is_inferred=cand.is_inferred,
+                            is_inferred=item.is_inferred,
+                            notes=item.evidence_notes,
                         )
                     )
                     created += 1
                     doc_created += 1
 
-            if not doc.extracted_text or not doc.extracted_text.strip():
-                continue
-            if doc.parser_used == "json_stdlib":
+                ai_count = int(structured.ai_extracted_count or 0)
+                if ai_count == 0 and structured.ai_status == "succeeded":
+                    ai_count = sum(
+                        1
+                        for it in structured.items
+                        if (it.extraction_method or structured.extraction_method)
+                        in {"gemini_structured_extraction", "ai_structured_extraction", "merged_extraction"}
+                    )
+                det_total = max(int(structured.deterministic_extracted_count or 0), det_candidates_count)
+                reconciled_cnt = int(structured.reconciled_count or 0)
+                conflicting_cnt = int(structured.conflict_count or 0)
+                missing_cnt = len(structured.missing_fields or [])
+                effective_method = structured.extraction_method
+                if det_candidates_count > 0 and ai_count > 0:
+                    effective_method = "merged_extraction"
+                elif det_candidates_count > 0 and ai_count == 0 and structured.ai_status in {"unavailable", "failed"}:
+                    effective_method = det_candidate_methods[0] if det_candidate_methods else "deterministic_table_extraction"
+
+                eff_det_status = (
+                    "succeeded"
+                    if (det_total > 0 or structured.deterministic_status == "succeeded")
+                    else "empty"
+                )
+                if structured.ai_status == "failed" and ai_count == 0 and det_total == 0:
+                    status_label = "Extraction failed"
+                elif structured.ai_status == "unavailable" and det_total == 0:
+                    status_label = "AI unavailable"
+                elif conflicting_cnt > 0 or ocr_status == "ocr_required":
+                    status_label = "Needs review"
+                elif reconciled_cnt > 0 or (ai_count > 0 and det_total > 0):
+                    status_label = "Combined extraction"
+                elif structured.ai_status == "succeeded":
+                    status_label = "AI extracted"
+                elif det_total > 0:
+                    status_label = "Deterministic extracted"
+                elif missing_cnt > 0:
+                    status_label = "Needs review"
+                else:
+                    status_label = "AI unavailable" if structured.ai_status == "unavailable" else "Needs review"
+
+                if structured.failure_reason:
+                    doc_warnings.append(structured.failure_reason)
+
                 ai_insights.append(
                     {
                         "document_id": doc.id,
                         "filename": doc.filename,
-                        "detected_document_type": doc.category or "specification",
-                        "summary": f"Parsed structured JSON '{doc.filename}' ({doc_created} new candidate record(s)).",
+                        "category": doc.category,
+                        "detected_document_type": structured.detected_document_type,
+                        "drawing_number": structured.drawing_number,
+                        "revision": structured.revision,
+                        "extraction_method": effective_method,
+                        "status_label": status_label,
+                        "ai_status": structured.ai_status,
+                        "deterministic_status": eff_det_status,
+                        "pages_processed": pages_processed,
+                        "tables_detected": tables_detected,
+                        "tables_processed": tables_processed,
+                        "ocr_status": ocr_status,
+                        "ai_extracted_count": ai_count,
+                        "deterministic_extracted_count": det_total,
+                        "reconciled_count": reconciled_cnt,
+                        "conflicting_count": conflicting_cnt,
+                        "missing_fields_count": missing_cnt,
+                        "warnings": list(dict.fromkeys(doc_warnings)),
+                        "failure_reason": structured.failure_reason,
+                        "error_category": structured.error_category,
+                        "summary": structured.summary
+                        or f"Processed {doc.filename} ({len(structured.items)} item(s) identified).",
+                        "annotations": list(structured.annotations[:8]),
+                        "missing_fields": list(structured.missing_fields[:10]),
+                        "extracted_count": doc_created,
+                    }
+                )
+            except Exception as doc_exc:
+                err_msg = f"Extraction failed for '{doc.filename}': {doc_exc}"
+                logs = _append_log({"logs": logs}, "extract_structural_info", err_msg, level="warning")
+                ai_insights.append(
+                    {
+                        "document_id": doc.id,
+                        "filename": doc.filename,
+                        "category": doc.category,
+                        "detected_document_type": doc.category or "unclassified",
+                        "extraction_method": "failed",
+                        "status_label": "Extraction failed",
+                        "ai_status": "failed",
+                        "deterministic_status": "succeeded" if det_candidates_count > 0 else "empty",
+                        "pages_processed": pages_processed,
+                        "tables_detected": tables_detected,
+                        "tables_processed": tables_processed,
+                        "ocr_status": ocr_status,
+                        "ai_extracted_count": 0,
+                        "deterministic_extracted_count": det_candidates_count,
+                        "reconciled_count": 0,
+                        "conflicting_count": 0,
+                        "missing_fields_count": 0,
+                        "warnings": list(dict.fromkeys([*doc_warnings, err_msg])),
+                        "failure_reason": err_msg,
+                        "error_category": "processing_error",
+                        "summary": err_msg,
                         "annotations": [],
                         "missing_fields": [],
                         "extracted_count": doc_created,
                     }
                 )
-                continue
-            # Update progress before external LLM call so UI polling shows active document progress
-            job = await self.db.get(ProcessingJob, state["job_id"])
-            if job:
-                job.current_stage = "extract_structural_info"
-                job.progress_percent = 45 + int((idx - 1) / total_docs * 20)
-                job.logs = _append_log(
-                    {"logs": logs},
-                    "extract_structural_info",
-                    f"Extracting ({idx}/{len(docs)}): {doc.filename}",
-                )
-                await self.db.commit()
-
-            structured = await self.extractor.extract(
-                filename=doc.filename,
-                content=doc.extracted_text,
-                task_type=state["task_type"],
-            )
-            # Re-verify project/document still exist after external LLM call before inserting records
-            if await self.db.get(Document, doc.id) is None:
-                continue
-            for item in structured.items:
-                src_ref = item.source_reference or doc.filename
-                existing = await self.db.scalar(
-                    select(ExtractedRecord).where(
-                        ExtractedRecord.project_id == state["project_id"],
-                        ExtractedRecord.document_id == doc.id,
-                        ExtractedRecord.member_id == item.member_id,
-                        ExtractedRecord.field_name == item.field_name,
-                        ExtractedRecord.field_value == item.field_value,
-                        ExtractedRecord.source_reference == src_ref,
-                    )
-                )
-                if existing:
-                    continue
-                self.db.add(
-                    ExtractedRecord(
-                        project_id=state["project_id"],
-                        owner_id=state["owner_id"],
-                        document_id=doc.id,
-                        member_id=item.member_id,
-                        member_type=item.member_type,
-                        field_name=item.field_name,
-                        field_value=item.field_value,
-                        unit=item.unit,
-                        source_reference=src_ref,
-                        original_text=item.original_text,
-                        extraction_method="ai_structured_extraction",
-                        confidence=item.confidence,
-                        verification_status="unverified",
-                        is_inferred=item.is_inferred,
-                    )
-                )
-                created += 1
-                doc_created += 1
-
-            ai_insights.append(
-                {
-                    "document_id": doc.id,
-                    "filename": doc.filename,
-                    "detected_document_type": structured.detected_document_type,
-                    "drawing_number": structured.drawing_number,
-                    "revision": structured.revision,
-                    "summary": structured.summary
-                    or f"Processed {doc.filename} ({len(structured.items)} item(s) identified).",
-                    "annotations": list(structured.annotations[:8]),
-                    "missing_fields": list(structured.missing_fields[:10]),
-                    "extracted_count": doc_created,
-                }
-            )
 
         await self.db.flush()
         logs = _append_log(
-            state,
+            {"logs": logs},
             "extract_structural_info",
-            f"Recorded {created} AI-extracted engineering field(s) with provenance.",
+            f"Recorded {created} extracted engineering field(s) with source provenance.",
         )
         next_state = {
             **state,

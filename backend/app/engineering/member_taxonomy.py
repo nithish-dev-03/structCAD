@@ -701,10 +701,14 @@ def classify_structural_member(
         if norm_type != "unknown":
             if ver_status == "verified" or method == "user_provided":
                 w = 0.96
-            elif method == "deterministic_parser":
+            elif method in {"deterministic_parser", "deterministic_table_extraction", "merged_extraction"}:
                 w = 0.92
-            elif method == "ai_structured_extraction":
+            elif method in {"ai_structured_extraction", "gemini_structured_extraction"}:
                 w = max(0.65, min(0.9, float(getattr(rec, "confidence", None) or 0.78)))
+            elif method in {"deterministic_regex_extraction", "pdf_text_extraction"}:
+                w = max(0.60, min(0.85, float(getattr(rec, "confidence", None) or 0.78)))
+            elif method in {"gemini_vision_ocr", "tesseract_ocr"}:
+                w = max(0.55, min(0.74, float(getattr(rec, "confidence", None) or 0.70)))
             else:
                 w = 0.55
             scores[norm_type] = max(scores[norm_type], w)

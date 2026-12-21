@@ -47,6 +47,8 @@ class ParsedDocumentResult(BaseModel):
 class OCRProvider(ABC):
     """Abstraction for OCR extraction on scanned PDFs and raster drawing images."""
 
+    provider_id: str = "ocr"
+
     @abstractmethod
     def is_available(self) -> bool:
         ...
@@ -59,6 +61,8 @@ class OCRProvider(ABC):
 class UnavailableOCRProvider(OCRProvider):
     """Default honest OCR provider when no local OCR binary or vision pass is enabled."""
 
+    provider_id = "unavailable"
+
     def is_available(self) -> bool:
         return False
 
@@ -68,6 +72,8 @@ class UnavailableOCRProvider(OCRProvider):
 
 class TesseractOCRProvider(OCRProvider):
     """Modular OCR provider backed by system tesseract binary when installed."""
+
+    provider_id = "tesseract_ocr"
 
     def __init__(self) -> None:
         self._bin = shutil.which("tesseract")
@@ -99,6 +105,8 @@ class GeminiVisionOCRProvider(OCRProvider):
     Strictly transcribes visible text, dimensions, bar callouts, and schedules verbatim
     without inventing missing or illegible engineering values.
     """
+
+    provider_id = "gemini_vision_ocr"
 
     @staticmethod
     def _detect_mime_type(image_bytes: bytes, source_label: str) -> str:
@@ -177,22 +185,31 @@ class GeminiVisionOCRProvider(OCRProvider):
 class CompositeOCRProvider(OCRProvider):
     """Tries local deterministic OCR first, then configured multimodal Gemini Vision OCR."""
 
+    provider_id = "composite_ocr"
+
     def __init__(self, providers: list[OCRProvider] | None = None) -> None:
         self._providers = (
             providers
             if providers is not None
             else [TesseractOCRProvider(), GeminiVisionOCRProvider()]
         )
+        self.last_provider_id: str = "unavailable"
 
     def is_available(self) -> bool:
         return any(provider.is_available() for provider in self._providers)
 
     def extract_text(self, image_bytes: bytes, source_label: str) -> str:
+        self.last_provider_id = "unavailable"
         for provider in self._providers:
             if not provider.is_available():
                 continue
             text = provider.extract_text(image_bytes, source_label).strip()
             if text:
+                self.last_provider_id = getattr(
+                    provider,
+                    "last_provider_id",
+                    getattr(provider, "provider_id", provider.__class__.__name__.lower()),
+                )
                 return text
         return ""
 

@@ -55,6 +55,7 @@ TASK_REQUIRED_FIELDS: dict[str, list[tuple[str, str]]] = {
 STANDARD_BAR_DIAMETERS_MM = {6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 25.0, 28.0, 32.0, 36.0, 40.0}
 MULTI_VALUE_SCHEDULE_FIELDS = {
     "bar_mark",
+    "bbs_bar_diameter",
     "top_bar_mark",
     "cut_length",
     "top_cut_length",

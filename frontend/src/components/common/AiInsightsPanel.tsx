@@ -1,11 +1,162 @@
-import { Bot, FileText, Sparkles } from "lucide-react";
+import React from "react";
+import { AlertTriangle, Bot, ChevronDown, ChevronRight, FileText, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { StatusBadge } from "@/components/common/StatusBadge";
 import type { AIDocumentInsight, ProcessingJob } from "@/types/api";
 
 interface AiInsightsPanelProps {
   job: ProcessingJob | null;
   title?: string;
+}
+
+function DocumentDiagnosticCard({ insight }: { insight: AIDocumentInsight }) {
+  const [expanded, setExpanded] = React.useState(Boolean(insight.failure_reason));
+
+  const methodLabel = (insight.extraction_method || insight.detected_document_type || "unclassified")
+    .replace(/_/g, " ");
+  const hasDiagnosticsDetails = Boolean(
+    insight.failure_reason ||
+      (insight.warnings && insight.warnings.length > 0) ||
+      (insight.annotations && insight.annotations.length > 0) ||
+      (insight.missing_fields && insight.missing_fields.length > 0)
+  );
+
+  return (
+    <div className="space-y-2.5 rounded-md border bg-muted/20 p-3 text-xs">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 font-semibold text-foreground">
+          <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span className="truncate" title={insight.filename}>
+            {insight.filename}
+          </span>
+        </div>
+        <div className="flex flex-wrap shrink-0 items-center gap-1">
+          {insight.status_label && <StatusBadge status={insight.status_label} />}
+          {insight.drawing_number && (
+            <Badge variant="secondary" className="font-mono text-[10px]">
+              {insight.drawing_number}
+              {insight.revision ? ` Rev ${insight.revision}` : ""}
+            </Badge>
+          )}
+          <Badge variant="outline" className="text-[10px]">
+            {insight.extracted_count ?? 0} new
+          </Badge>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-1.5 rounded border bg-background/60 p-2 text-[11px] sm:grid-cols-4">
+        <div>
+          <span className="block text-[10px] uppercase tracking-wide text-muted-foreground">
+            Method
+          </span>
+          <span className="font-medium capitalize text-foreground">{methodLabel}</span>
+        </div>
+        <div>
+          <span className="block text-[10px] uppercase tracking-wide text-muted-foreground">
+            Pages / Tables
+          </span>
+          <span className="font-mono text-foreground">
+            {insight.pages_processed ?? 1} pg • {insight.tables_processed ?? 0}/
+            {insight.tables_detected ?? 0} tbl
+          </span>
+        </div>
+        <div>
+          <span className="block text-[10px] uppercase tracking-wide text-muted-foreground">
+            OCR / AI Status
+          </span>
+          <span className="font-medium capitalize text-foreground">
+            {(insight.ocr_status ?? "not_needed").replace(/_/g, " ")} /{" "}
+            {insight.ai_status ?? "succeeded"}
+          </span>
+        </div>
+        <div>
+          <span className="block text-[10px] uppercase tracking-wide text-muted-foreground">
+            Field Counts
+          </span>
+          <span className="font-mono text-foreground">
+            AI:{insight.ai_extracted_count ?? 0} Det:{insight.deterministic_extracted_count ?? 0} Rec:
+            {insight.reconciled_count ?? 0} Conf:{insight.conflicting_count ?? 0}
+          </span>
+        </div>
+      </div>
+
+      {insight.summary && (
+        <p className="leading-relaxed text-muted-foreground">{insight.summary}</p>
+      )}
+
+      {insight.failure_reason && (
+        <div className="flex items-start gap-1.5 rounded border border-amber-300/70 bg-amber-50/70 p-2 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>{insight.failure_reason}</span>
+        </div>
+      )}
+
+      {hasDiagnosticsDetails && (
+        <div>
+          <button
+            type="button"
+            onClick={() => setExpanded((prev) => !prev)}
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+          >
+            {expanded ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+            {expanded ? "Hide extraction diagnostics" : "Show extraction diagnostics"}
+          </button>
+
+          {expanded && (
+            <div className="mt-2 space-y-2 border-t pt-2">
+              {insight.category && (
+                <div className="text-[11px] text-muted-foreground">
+                  Category:{" "}
+                  <span className="font-medium capitalize text-foreground">
+                    {insight.category.replace(/_/g, " ")}
+                  </span>
+                  {typeof insight.missing_fields_count === "number" && (
+                    <span className="ml-3">
+                      Missing noted: <strong className="font-mono">{insight.missing_fields_count}</strong>
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {insight.warnings && insight.warnings.length > 0 && (
+                <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-amber-800 dark:text-amber-300">
+                  {insight.warnings.map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              )}
+
+              {insight.annotations && insight.annotations.length > 0 && (
+                <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-foreground/80">
+                  {insight.annotations.slice(0, 6).map((note, i) => (
+                    <li key={i}>{note}</li>
+                  ))}
+                </ul>
+              )}
+
+              {insight.missing_fields && insight.missing_fields.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                  <span className="text-[11px] text-amber-700 dark:text-amber-400">
+                    Noted missing:
+                  </span>
+                  {insight.missing_fields.slice(0, 8).map((f) => (
+                    <Badge key={f} variant="warning" className="text-[10px]">
+                      {f.replace(/_/g, " ")}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function AiInsightsPanel({
@@ -38,7 +189,7 @@ export function AiInsightsPanel({
             <div>
               <CardTitle className="text-base">{title}</CardTitle>
               <CardDescription>
-                Plain-language interpretation from AI extraction for task{" "}
+                Plain-language interpretation &amp; per-document diagnostics for task{" "}
                 <span className="font-medium text-foreground">
                   {job.task_type.replace(/_/g, " ")}
                 </span>
@@ -63,57 +214,14 @@ export function AiInsightsPanel({
         {insights.length > 0 && (
           <div className="space-y-2">
             <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              Per-Document AI Findings ({insights.length})
+              Per-Document Extraction Diagnostics ({insights.length})
             </h4>
-            <div className="grid gap-2.5 md:grid-cols-2">
+            <div className="grid gap-3 lg:grid-cols-2">
               {insights.map((ins, idx) => (
-                <div
+                <DocumentDiagnosticCard
                   key={`${ins.document_id ?? ins.filename}-${idx}`}
-                  className="space-y-2 rounded-md border bg-muted/20 p-3 text-xs"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5 font-semibold text-foreground">
-                      <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                      <span className="truncate">{ins.filename}</span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      {ins.drawing_number && (
-                        <Badge variant="secondary" className="font-mono text-[10px]">
-                          {ins.drawing_number}
-                          {ins.revision ? ` Rev ${ins.revision}` : ""}
-                        </Badge>
-                      )}
-                      <Badge variant="outline" className="text-[10px]">
-                        {ins.extracted_count ?? 0} new
-                      </Badge>
-                    </div>
-                  </div>
-
-                  {ins.summary && (
-                    <p className="leading-relaxed text-muted-foreground">{ins.summary}</p>
-                  )}
-
-                  {ins.annotations && ins.annotations.length > 0 && (
-                    <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-foreground/80">
-                      {ins.annotations.slice(0, 4).map((note, i) => (
-                        <li key={i}>{note}</li>
-                      ))}
-                    </ul>
-                  )}
-
-                  {ins.missing_fields && ins.missing_fields.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                      <span className="text-[11px] text-amber-700 dark:text-amber-400">
-                        Noted missing:
-                      </span>
-                      {ins.missing_fields.slice(0, 6).map((f) => (
-                        <Badge key={f} variant="warning" className="text-[10px]">
-                          {f.replace(/_/g, " ")}
-                        </Badge>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                  insight={ins}
+                />
               ))}
             </div>
           </div>

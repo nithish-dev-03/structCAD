@@ -51,6 +51,10 @@ class Settings(BaseSettings):
     BULK_EXTRACTION_CHUNK_SIZE: int = 500
     DEFAULT_PAGE_SIZE: int = 25
     MAX_PAGE_SIZE: int = 500
+    GEMINI_TIMEOUT_SECONDS: float = 45.0
+    GEMINI_MAX_RETRIES: int = 2
+    GEMINI_MAX_CONCURRENCY: int = 3
+    EXTRACTION_CHUNK_CHAR_LIMIT: int = 14000
 
     CORS_ORIGINS: str = "http://localhost:5173"
 

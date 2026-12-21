@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DocumentAnalysisPage } from "@/features/extraction/DocumentAnalysisPage";
 import { DocumentUploadPage } from "@/features/documents/DocumentUploadPage";
+import { ProcessingWorkspacePage } from "@/features/processing/ProcessingWorkspacePage";
 import { useAuthStore } from "@/stores/authStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
 import * as apiClient from "@/lib/apiClient";
@@ -373,5 +374,86 @@ describe("Server-Side Pagination & Cross-Page Bulk Selection", () => {
       expect(apiSpy).toHaveBeenCalledWith(expect.stringContaining("page=1"));
       expect(screen.getByText("F1-A1")).toBeInTheDocument();
     });
+  });
+
+  it("renders per-document extraction diagnostics and expandable failure reasons on ProcessingWorkspacePage", async () => {
+    vi.spyOn(apiClient, "apiRequest").mockImplementation(async (path: string) => {
+      if (path.includes("/jobs")) {
+        return [
+          {
+            id: "job-diag-1",
+            project_id: "proj-1",
+            job_type: "langgraph_pipeline",
+            task_type: "beam_reinforcement_detail",
+            status: "waiting_for_review",
+            current_stage: "human_review_gate",
+            progress_percent: 92,
+            logs: [],
+            requires_human_action: true,
+            error_message: null,
+            created_at: "2026-12-21T07:00:00Z",
+            updated_at: "2026-12-21T07:01:00Z",
+            result_summary: {
+              validation_status: "Needs Review",
+              ai_summary_message: "Processed 2 schedule PDFs.",
+              ai_insights: [
+                {
+                  document_id: "d-1",
+                  filename: "AIBC-J241-SD-STR-E18-552-555_Schedule.pdf",
+                  category: "bar_bending_schedule",
+                  extraction_method: "merged_extraction",
+                  status_label: "Combined extraction",
+                  ai_status: "succeeded",
+                  deterministic_status: "succeeded",
+                  pages_processed: 12,
+                  tables_detected: 12,
+                  tables_processed: 12,
+                  ocr_status: "not_needed",
+                  ai_extracted_count: 24,
+                  deterministic_extracted_count: 546,
+                  reconciled_count: 16,
+                  conflicting_count: 2,
+                  missing_fields_count: 1,
+                  summary: "Extracted BS 8666 BBS schedule tables.",
+                  annotations: ["BS 8666 - 2005"],
+                  missing_fields: ["beam_span"],
+                  extracted_count: 546,
+                },
+                {
+                  document_id: "d-2",
+                  filename: "broken_scan.pdf",
+                  category: "structural_drawing",
+                  extraction_method: "deterministic_regex_extraction",
+                  status_label: "Extraction failed",
+                  ai_status: "failed",
+                  deterministic_status: "empty",
+                  pages_processed: 1,
+                  tables_detected: 0,
+                  tables_processed: 0,
+                  ocr_status: "ocr_required",
+                  ai_extracted_count: 0,
+                  deterministic_extracted_count: 0,
+                  reconciled_count: 0,
+                  conflicting_count: 0,
+                  missing_fields_count: 0,
+                  failure_reason: "Gemini API quota exceeded: billing limit reached",
+                  warnings: ["OCR required for scanned page 1"],
+                  summary: "Fallback could not read scanned drawing.",
+                  extracted_count: 0,
+                },
+              ],
+            },
+          },
+        ];
+      }
+      return [];
+    });
+
+    renderPage(<ProcessingWorkspacePage />);
+    expect(await screen.findByText("AIBC-J241-SD-STR-E18-552-555_Schedule.pdf")).toBeInTheDocument();
+    expect(screen.getByText(/Combined extraction/i)).toBeInTheDocument();
+    expect(screen.getByText(/12 pg • 12\/12 tbl/i)).toBeInTheDocument();
+    expect(screen.getByText(/Gemini API quota exceeded: billing limit reached/i)).toBeInTheDocument();
+    expect(screen.getByText(/OCR required for scanned page 1/i)).toBeInTheDocument();
   });
 });

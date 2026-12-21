@@ -78,6 +78,13 @@ export interface DocumentItem {
 
 export type ProvenanceMethod =
   | "deterministic_parser"
+  | "deterministic_table_extraction"
+  | "deterministic_regex_extraction"
+  | "pdf_text_extraction"
+  | "gemini_structured_extraction"
+  | "gemini_vision_ocr"
+  | "tesseract_ocr"
+  | "merged_extraction"
   | "ai_structured_extraction"
   | "user_provided"
   | "inferred";
@@ -207,9 +214,26 @@ export type JobStatus =
 export interface AIDocumentInsight {
   document_id?: string;
   filename: string;
+  category?: string;
   detected_document_type?: string;
   drawing_number?: string | null;
   revision?: string | null;
+  extraction_method?: string;
+  status_label?: string;
+  ai_status?: string;
+  deterministic_status?: string;
+  pages_processed?: number;
+  tables_detected?: number;
+  tables_processed?: number;
+  ocr_status?: string;
+  ai_extracted_count?: number;
+  deterministic_extracted_count?: number;
+  reconciled_count?: number;
+  conflicting_count?: number;
+  missing_fields_count?: number;
+  warnings?: string[];
+  failure_reason?: string | null;
+  error_category?: string | null;
   summary?: string | null;
   annotations?: string[];
   missing_fields?: string[];
